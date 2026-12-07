@@ -1,0 +1,417 @@
+package com.hanhan.kaogong
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Color
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import com.chaquo.python.PyObject
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 考公脑库 · 平板壳。
+ *
+ * 本地跑的是和桌面完全相同的 server.py（Chaquopy 提供 Python 运行时），
+ * WebView 只是打开 http://127.0.0.1:8300。所以离线可用、行为与电脑一致。
+ *
+ * 数据目录 filesDir/kg：
+ *   kaogong.db   题库（首启从 assets/seed 释放；可被「同步题库」整库替换）
+ *   users.db     本机学习进度（可被「同步进度」覆盖）
+ *   static/      前端资源（每次升级 APK 重新释放）
+ *   90-图片/      配图缓存（按需从电脑回源，越用越全）
+ */
+class MainActivity : Activity() {
+
+    private lateinit var web: WebView
+    private lateinit var status: TextView
+    private lateinit var bar: ProgressBar
+    private lateinit var mask: LinearLayout
+    private val ui = Handler(Looper.getMainLooper())
+    private val root by lazy { File(filesDir, "kg") }
+    private val prefs by lazy { getSharedPreferences("kg", Context.MODE_PRIVATE) }
+    private var port = 8300
+    private var boot: PyObject? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+        Thread { firstRun() }.start()
+    }
+
+    private fun buildUi() {
+        val box = FrameLayout(this)
+        web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            webViewClient = WebViewClient()
+        }
+        box.addView(web, FrameLayout.LayoutParams(-1, -1))
+
+        mask = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.rgb(250, 248, 244))
+            setPadding(48, 48, 48, 48)
+            addView(TextView(this@MainActivity).apply {
+                text = "考公脑库"
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setTextColor(Color.rgb(40, 40, 40))
+            })
+            status = TextView(this@MainActivity).apply {
+                text = "启动中…"
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(0, 32, 0, 24)
+                setTextColor(Color.rgb(90, 90, 90))
+            }
+            addView(status)
+            bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = 0
+            }
+            addView(bar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
+        }
+        box.addView(mask, FrameLayout.LayoutParams(-1, -1))
+        setContentView(box)
+    }
+
+    // ---------------- 首次准备 / 启动 ----------------
+
+    private fun firstRun() {
+        try {
+            root.mkdirs()
+            say("准备前端资源…")
+            copyStatic()
+            val db = File(root, "kaogong.db")
+            if (!db.exists() || db.length() < 1024) {
+                say("首次运行：释放内置题库（约 148MB）…")
+                copyAsset("seed/kaogong.db", db)
+            }
+            say("启动本地服务…")
+            startPy()
+            ui.post {
+                web.loadUrl("http://127.0.0.1:$port/")
+                mask.visibility = View.GONE
+            }
+        } catch (e: Throwable) {
+            say("启动失败：" + (e.message ?: e.toString()))
+        }
+    }
+
+    private fun startPy() {
+        if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+        boot = Python.getInstance().getModule("kgboot")
+        port = boot!!.callAttr(
+            "start", root.absolutePath, File(root, "static").absolutePath,
+            prefs.getString("remote", "") ?: "", port
+        ).toInt()
+    }
+
+    private fun copyStatic() {
+        val dst = File(root, "static")
+        val ver = packageManager.getPackageInfo(packageName, 0).versionCode
+        if (dst.exists() && prefs.getInt("staticVer", -1) == ver) return
+        dst.deleteRecursively()
+        dst.mkdirs()
+        copyAssetDir("static", dst)
+        prefs.edit().putInt("staticVer", ver).apply()
+    }
+
+    private fun copyAssetDir(assetPath: String, dst: File) {
+        val names = assets.list(assetPath) ?: return
+        for (n in names) {
+            val child = if (assetPath.isEmpty()) n else "$assetPath/$n"
+            val out = File(dst, n)
+            val sub = assets.list(child) ?: emptyArray()
+            if (sub.isNotEmpty()) {          // 目录
+                out.mkdirs()
+                copyAssetDir(child, out)
+            } else {
+                copyAsset(child, out)
+            }
+        }
+    }
+
+    private fun copyAsset(assetPath: String, dst: File) {
+        dst.parentFile?.mkdirs()
+        assets.open(assetPath).use { ins ->
+            FileOutputStream(dst).use { out ->
+                val buf = ByteArray(256 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    if (total % (8 * 1024 * 1024) < buf.size) ui.post { say("释放题库 ${total / 1048576} MB …") }
+                }
+            }
+        }
+    }
+
+    // ---------------- 同步 ----------------
+
+    private fun askSync() {
+        val input = EditText(this).apply {
+            setText(prefs.getString("remote", "192.168.10.115:8300"))
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("从电脑同步")
+            .setMessage("填运行 python3 server.py 的那台电脑（同一 Wi-Fi 下）")
+            .setView(input)
+            .setPositiveButton("题库+进度") { _, _ -> doSync(input.text.toString(), true, true) }
+            .setNeutralButton("只同步进度") { _, _ -> doSync(input.text.toString(), false, true) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doSync(rawBase: String, withBank: Boolean, withState: Boolean) {
+        val base = normalize(rawBase)
+        if (base.isEmpty()) { toast("地址不能为空"); return }
+        showMask("连接 $base …")
+        Thread {
+            try {
+                val info = JSONObject(getText("$base/api/sync/info", 20000))
+                val users = info.optJSONArray("users")
+                var uid = info.optString("uid")
+                var uname = ""
+                if (users != null && users.length() > 0) {
+                    var best = users.getJSONObject(0)
+                    for (i in 1 until users.length()) {
+                        val u = users.getJSONObject(i)
+                        if (u.optInt("n") > best.optInt("n")) best = u
+                    }
+                    uid = best.optString("id")
+                    uname = best.optString("name")
+                }
+                say("目标账号：${if (uname.isEmpty()) uid else uname} · 题库 ${info.optInt("questions")} 题")
+
+                boot?.callAttr("stop")
+                Thread.sleep(400)          // 等 HTTP 线程真正退出，再动库文件
+
+                if (withBank) {
+                    say("下载题库 ${info.optInt("questions")} 题…")
+                    val tmp = File(root, "kaogong.db.tmp")
+                    tmp.delete()
+                    download("$base/api/sync/bank", tmp)
+                    checkSqlite(tmp)
+                    swapBank(tmp)
+                }
+                if (withState && uid.isNotEmpty()) {
+                    say("同步学习进度…")
+                    val st = getText("$base/api/sync/state?uid=" + urlenc(uid), 30000)
+                    boot!!.callAttr("import_state", st)
+                }
+                boot?.callAttr("set_remote", base)
+                prefs.edit().putString("remote", base).apply()
+
+                say("重启本地服务…")
+                startPy()
+                ui.post {
+                    web.loadUrl("http://127.0.0.1:$port/")
+                    mask.visibility = View.GONE
+                    toast("同步完成")
+                }
+            } catch (e: Throwable) {
+                val msg = e.message ?: e.toString()
+                say("同步失败：$msg")
+                if (boot != null) { try { startPy() } catch (_: Throwable) {} }
+                ui.post { toast("同步失败：$msg") }
+            }
+        }.start()
+    }
+
+    private fun swapBank(tmp: File) {
+        val db = File(root, "kaogong.db")
+        val bak = File(root, "kaogong.db.bak")
+        bak.delete()
+        if (db.exists()) db.renameTo(bak)
+        if (!tmp.renameTo(db)) {
+            bak.renameTo(db)                 // 回滚，别把旧库弄丢
+            throw RuntimeException("题库替换失败")
+        }
+        bak.delete()
+        boot?.callAttr("after_bank_swap")
+    }
+
+    private fun githubBank() {
+        val base = "https://raw.githubusercontent.com/jangviktor-web/GongkaoNaoku/master/"
+        AlertDialog.Builder(this)
+            .setTitle("从 GitHub 更新题库")
+            .setMessage("下载上游题库（约 148MB，5 个分卷）覆盖本机题库。\n\n注意：只更新题库，不含你的学习进度；配图仍需连电脑按需缓存。")
+            .setPositiveButton("开始") { _, _ ->
+                showMask("连接 GitHub …")
+                Thread {
+                    try {
+                        boot?.callAttr("stop")
+                        Thread.sleep(400)
+                        val tmp = File(root, "kaogong.db.tmp")
+                        tmp.delete()
+                        for (i in 0..4) {
+                            val p = "0$i"
+                            say("下载分卷 ${i + 1}/5 …")
+                            downloadAppend("$base/kaogong.db.part-$p", tmp)
+                        }
+                        checkSqlite(tmp)
+                        swapBank(tmp)
+                        say("重启本地服务…")
+                        startPy()
+                        ui.post {
+                            web.loadUrl("http://127.0.0.1:$port/")
+                            mask.visibility = View.GONE
+                            toast("题库已更新")
+                        }
+                    } catch (e: Throwable) {
+                        say("更新失败：" + (e.message ?: e.toString()))
+                        if (boot != null) { try { startPy() } catch (_: Throwable) {} }
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun checkSqlite(f: File) {
+        if (!f.exists() || f.length() < 4096) throw RuntimeException("下载不完整")
+        f.inputStream().use { ins ->
+            val head = ByteArray(16)
+            val n = ins.read(head)
+            val magic = String(head, 0, maxOf(n, 0), Charsets.ISO_8859_1)
+            if (!magic.startsWith("SQLite format 3")) throw RuntimeException("不是合法的题库文件")
+        }
+    }
+
+    // ---------------- HTTP ----------------
+
+    private fun normalize(s: String): String {
+        var v = s.trim()
+        if (v.isEmpty()) return ""
+        if (!v.startsWith("http://") && !v.startsWith("https://")) v = "http://$v"
+        return v.trimEnd('/')
+    }
+
+    private fun open(url: String, timeout: Int): HttpURLConnection {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = timeout
+        c.instanceFollowRedirects = true
+        return c
+    }
+
+    private fun getText(url: String, timeout: Int): String {
+        val c = open(url, timeout)
+        try {
+            if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+            return c.inputStream.bufferedReader().use { it.readText() }
+        } finally { c.disconnect() }
+    }
+
+    private fun download(url: String, dst: File) {
+        val c = open(url, 120000)
+        try {
+            if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+            val total = c.contentLengthLong
+            c.inputStream.use { ins ->
+                FileOutputStream(dst).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    var got = 0L
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        got += n
+                        if (total > 0) ui.post { bar.progress = (got * 100 / total).toInt() }
+                    }
+                }
+            }
+        } finally { c.disconnect() }
+    }
+
+    private fun downloadAppend(url: String, dst: File) {
+        val c = open(url, 120000)
+        try {
+            if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+            c.inputStream.use { ins ->
+                FileOutputStream(dst, true).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+        } finally { c.disconnect() }
+    }
+
+    // ---------------- 小工具 ----------------
+
+    private fun urlenc(s: String): String =
+        java.net.URLEncoder.encode(s, "UTF-8")
+
+    private fun say(msg: String) {
+        ui.post { status.text = msg }
+    }
+
+    private fun showMask(msg: String) {
+        ui.post {
+            mask.visibility = View.VISIBLE
+            bar.progress = 0
+            status.text = msg
+        }
+    }
+
+    private fun toast(msg: String) {
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    // ---------------- 菜单 / 返回键 ----------------
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menu.add(0, 1, 0, "从电脑同步")
+        menu.add(0, 2, 1, "从 GitHub 更新题库")
+        menu.add(0, 3, 2, "重新加载页面")
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        when (item.itemId) {
+            1 -> askSync()
+            2 -> githubBank()
+            3 -> web.reload()
+        }
+        return true
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+}

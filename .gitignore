@@ -1,0 +1,27 @@
+# ---------- 上游克隆的 git（改名保存，不入库；要更新上游时改回 .git） ----------
+.upstream-git/
+
+# ---------- 运行期生成 / 个人数据 ----------
+GongkaoNaoku/kaogong.db
+GongkaoNaoku/users.db
+GongkaoNaoku/90-图片/
+GongkaoNaoku/server.log
+GongkaoNaoku/__pycache__/
+GongkaoNaoku/*.py[cod]
+GongkaoNaoku/.deploy_backup/
+GongkaoNaoku/kaogong.db.bak*
+
+# ---------- Obsidian 导出（体积大，可随时用 export_vault.py 重生成） ----------
+vault/
+
+# ---------- Android 构建产物 ----------
+android/.gradle/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/seed/kaogong.db
+
+# ---------- 系统 / 编辑器 ----------
+.DS_Store
+.idea/
+.vscode/
+*.log
