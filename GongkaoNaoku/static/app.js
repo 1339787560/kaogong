@@ -426,6 +426,22 @@ function blanks(html) {
   }).join('');
 }
 
+/* 打乱只改变显示顺序，而解析文本是按**原始选项序**写的（「A项：…」「故正确答案为C」）。
+   这里把解析里的字母引用按本次显示映射重写一遍，用户看到的文字与选项才一致。
+   只认强模式，避开误伤：母题里「A 随着 B 的变化而变化」这类变量名不含「项」也不算答案引用。 */
+function remapLetters(text, ord, os) {
+  if (!text) return '';
+  const disp = k => {
+    const pos = ord.findIndex(i => os[i] && os[i].key === k);
+    return pos >= 0 ? ('ABCDEFGH'.charAt(pos) || k) : k;
+  };
+  const re = /([A-H])项|((?:正确答案|参考答案|答案|故选|应选|选)[是为]?\s*[:：]?\s*)([A-H]{1,4})/g;
+  return String(text).replace(re, (m, one, pre, many) => {
+    if (one) return disp(one) + '项';
+    return pre + String(many).split('').map(disp).join('');
+  });
+}
+
 function letterOnly(c) {
   const os = c.options || [];
   return os.length > 0 && os.every(o => String(o.label || '').trim() === String(o.key || '').trim());
@@ -501,7 +517,7 @@ function renderQ() {
   let analysis = '';
   if (revealed && full) {
     const blk = (t, v) => v && String(v).trim()
-      ? '<h3>' + t + '</h3><div class="body">' + blanks(v) + '</div>' : '';
+      ? '<h3>' + t + '</h3><div class="body">' + blanks(remapLetters(v, ord, os)) + '</div>' : '';
     analysis = '<div class="analysis">' +
       blk('解析', full.analysis) + blk('母题 / 方法', full.mother) +
       blk('推理链', full.reasoning) + blk('最快解法', full.fastest) + blk('易错点', full.pitfalls) +

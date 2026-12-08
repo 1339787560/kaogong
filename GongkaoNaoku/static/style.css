@@ -275,3 +275,6 @@ table.list th { color: var(--muted); font-weight: 500; font-size: .86em; }
 }
 .practice.collapsed .plist-fab { display: block; }
 @media (max-width: 760px) { .plist-fab { display: block; } }
+/* 展开按钮浮在左上角时，正文必须让出这块地方（否则标签被压住） */
+.practice.collapsed .pmain { padding-left: 58px; }
+@media (max-width: 760px) { .pmain { padding-left: 58px; } }

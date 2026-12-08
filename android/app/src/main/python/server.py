@@ -11,6 +11,9 @@ sys.path.insert(0, HERE)
 import sm2
 import migrate_v2
 import migrate_v4
+import progress_sync
+import github_sync
+import import_qa
 
 # ---------- 多用户（纯本地身份标识，最多 3 个账号） ----------
 DEFAULT_UID = "u1"
@@ -401,6 +404,14 @@ def ensure_tables():
     if not q_one("SELECT value FROM settings WHERE key='daily_goal'"):
         db().execute("INSERT INTO settings(key,value) VALUES('daily_goal','20')")
     db().commit()
+    progress_sync.ensure_schema(db())   # v2：设备身份 / 对端快照 / 进度垃圾箱 / 模式
+    # v2：作答记录补「耗时」与「模式」，供「今日/总进度按模式筛选 + 单题均耗时」使用
+    for _col, _ddl in (("elapsed_ms", "INTEGER DEFAULT 0"), ("mode", "TEXT DEFAULT ''")):
+        try:
+            db().execute("ALTER TABLE reviews ADD COLUMN %s %s" % (_col, _ddl))
+            db().commit()
+        except Exception:
+            pass          # 已存在
     # 游客(匿名)账号标记：anon=1 表示免注册账号，退出时一并清除数据
     try:
         db().execute("ALTER TABLE users ADD COLUMN anon INTEGER DEFAULT 0")
@@ -540,6 +551,31 @@ def _new_my_qid():
     return "M%06d" % n
 
 
+def insert_mine(vals, opts, qtype="single"):
+    """自建题入库：手工新建（/api/manage/save）与批量导入（/api/import/save）共用。
+
+    qtype 支持 single / multi / judge —— 原 manage 那条硬编码 single，导入多选会丢语义。
+    """
+    qid = _new_my_qid()
+    refs = extract_imgs(vals.get("stem", ""))
+    db().execute("""INSERT INTO qdb.questions
+        (qid,module,category,kadian,region,year,paper,ask_model,reasoning,fastest,pitfalls,mother,
+         stem,options,answer,analysis,material,material_ref,doubt,related,img_refs,has_image,
+         path,freq,qtype,source,n_paper,origin,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (qid, vals.get("module", ""), vals.get("category", ""), vals.get("kadian", ""),
+                  vals.get("region", ""), vals.get("year", ""), vals.get("paper", ""),
+                  vals.get("ask_model", ""), vals.get("reasoning", ""), vals.get("fastest", ""),
+                  vals.get("pitfalls", ""), vals.get("mother", ""), vals.get("stem", ""),
+                  json.dumps(opts or [], ensure_ascii=False), vals.get("answer", ""),
+                  vals.get("analysis", ""), vals.get("material", ""), "", "", "",
+                  refs, 1 if refs else 0,
+                  "", 1, qtype, "自建", 1, "mine", now(), now()))
+    db().commit()
+    return q_one("SELECT id FROM qdb.questions WHERE qid=?", (qid,))["id"], qid
+
+
+
 def extract_imgs(text):
     """从 HTML 里抠出 /90-图片/ 引用（与 parse.py 同口径）。"""
     refs = re.findall(r"/90-图片/[^\"' )>]+", text or "")
@@ -587,6 +623,7 @@ def clean_card(row, reveal=False, uid=DEFAULT_UID):
         "options": json.loads(row["options"] or "[]"),
         "material": safe_material(row["material"]) if not reveal else row["material"],
         "material_ref": row.get("material_ref", ""),
+        "qtype": row["qtype"],       # single / multi / judge —— 前端据此决定单选还是多选提交
     }
     if not reveal:
         for o in d["options"]:
@@ -645,6 +682,39 @@ def build_where(module, category, kadian):
     if kadian:
         cond.append("q.kadian LIKE ?"); args.append("%" + kadian + "%")
     return (" AND " + " AND ".join(cond)) if cond else "", args
+def review_stat(uid, day=None, mode="", module="", region="", year="", dfrom="", dto=""):
+    """作答聚合（今日 / 总进度共用）。准度按 grade>=3 记对，与 sm2 判分口径一致。
+
+    reviews 只有 qid/grade/ts/elapsed_ms/mode；按模块/地区/年份筛需 JOIN 题库。
+    ponytail: LEFT JOIN 全表扫，2.7 万题 + 数万条作答仍是毫秒级；上百万条再考虑加索引。
+    """
+    cond, args = [], []
+    if day:
+        cond.append("date(r.ts)=?"); args.append(day)
+    if mode:
+        cond.append("r.mode=?"); args.append(mode)
+    if module:
+        cond.append("q.module=?"); args.append(module)
+    if region:
+        cond.append("q.region=?"); args.append(region)
+    if year:
+        cond.append("q.year=?"); args.append(year)
+    if dfrom:
+        cond.append("date(r.ts)>=?"); args.append(dfrom)
+    if dto:
+        cond.append("date(r.ts)<=?"); args.append(dto)
+    w = (" AND " + " AND ".join(cond)) if cond else ""
+    r = q_one("SELECT COUNT(*) n, COUNT(DISTINCT r.qid) qc, "
+              "COALESCE(SUM(r.elapsed_ms),0) ms, "
+              "COALESCE(SUM(CASE WHEN r.grade>=3 THEN 1 ELSE 0 END),0) ok, "
+              "COUNT(DISTINCT CASE WHEN r.grade<3 THEN r.qid END) wrongq "
+              "FROM reviews r LEFT JOIN qdb.questions q ON q.qid=r.qid "
+              "WHERE r.user_id=?" + w, (uid, *args))
+    n = r["n"] or 0
+    return {"answered": n, "questions": r["qc"] or 0, "wrong_questions": r["wrongq"] or 0,
+            "total_ms": r["ms"] or 0, "avg_ms": int((r["ms"] or 0) / n) if n else 0,
+            "correct": r["ok"] or 0,
+            "accuracy": round((r["ok"] or 0) * 100.0 / n, 1) if n else 0.0}
 
 
 # ============ 只读运营面板（/ops）============
@@ -994,6 +1064,9 @@ class Handler(BaseHTTPRequestHandler):
         # 图片上传走原始字节（浏览器 fetch(body: file) 直传），不解析 JSON
         if path == "/api/upload":
             return self.api_upload(u.query)
+        if path in ("/api/import/file", "/api/import/ocr"):
+            return self.api_import_blob(path, u.query)
+
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b"{}"
         try:
@@ -1028,6 +1101,20 @@ class Handler(BaseHTTPRequestHandler):
             "/api/auth/upgrade": self.api_auth_upgrade,
             "/api/auth/password": self.api_auth_password,
             "/api/auth/claim": self.api_auth_claim,
+            # v2：多设备进度 / 自定义模式
+            "/api/device/hello": self.api_device_hello,
+            "/api/progress/import": self.api_progress_import,
+            "/api/progress/merge": self.api_progress_merge,
+            "/api/trash/purge": self.api_trash_purge,
+            "/api/modes/save": self.api_modes_save,
+            "/api/modes/delete": self.api_modes_delete,
+            # v2：GitHub 进度搬运（一台设备一个文件，写者隔离）
+            "/api/github/config": self.api_github_config,
+            "/api/github/test": self.api_github_test,
+            "/api/github/push": self.api_github_push,
+            "/api/github/pull": self.api_github_pull,
+            # v2：题目导入（文件 / 图片 → 切题 → 入库）
+            "/api/import/save": self.api_import_save,
         }
         fn = routes.get(path)
         if fn:
@@ -1113,6 +1200,13 @@ class Handler(BaseHTTPRequestHandler):
             unborrow()
 
     def api(self, path, g):
+        # v2：多设备进度（快照/差异/合并/垃圾箱）+ 自定义模式
+        if path.startswith("/api/progress/") or path.startswith("/api/device/") \
+                or path.startswith("/api/import/") \
+                or path.startswith("/api/github/") \
+                or path == "/api/trash" or path == "/api/modes":
+            return self.api_v2_get(path, g)
+
         # 平板同步
         if path == "/api/sync/info":
             return self.api_sync_info()
@@ -1137,6 +1231,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/stats":
             t = today(); uid = need_uid(g("token"))
+            # 可选筛选（今日/总进度共用）：mode / module / region / year / from / to
+            flt = dict(mode=(g("mode") or "").strip(), module=(g("module") or "").strip(),
+                       region=(g("region") or "").strip(), year=(g("year") or "").strip(),
+                       dfrom=(g("from") or "").strip(), dto=(g("to") or "").strip())
             learned = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND status!='new'", (uid,))["n"]
             total_q = q_total()
             due_new = max(0, total_q - learned)   # 没进度行的题都算新题，不必预铺行
@@ -1144,6 +1242,7 @@ class Handler(BaseHTTPRequestHandler):
             studied_today = q_one("SELECT COUNT(DISTINCT qid) n FROM reviews WHERE user_id=? AND date(ts)=?", (uid, t))["n"]
             wrong_n = q_one("SELECT COUNT(*) n FROM srs WHERE user_id=? AND wrong>0", (uid,))["n"]
             fav_n = q_one("SELECT COUNT(*) n FROM favorites WHERE user_id=?", (uid,))["n"]
+            fav_today = q_one("SELECT COUNT(*) n FROM favorites WHERE user_id=? AND date(added)=?", (uid, t))["n"]
             by_mod = q_all("""SELECT q.module m, COUNT(*) total,
                               SUM(CASE WHEN s.qid IS NOT NULL AND s.status!='new' THEN 1 ELSE 0 END) learned
                               FROM qdb.questions q LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=?
@@ -1158,75 +1257,117 @@ class Handler(BaseHTTPRequestHandler):
                 "new": due_new, "due_review": due_rev, "learned": learned,
                 "studied_today": studied_today, "by_module": by_mod,
                 "due_by_module": due_by_mod, "mastery": buckets,
-                "wrong": wrong_n, "fav": fav_n,
-                "total": total_q,
+                "wrong": wrong_n, "fav": fav_n, "fav_today": fav_today,
+                "total": total_q, "today_date": t, "filter": flt,
+                # v2：今日 / 总进度 6 指标（已学习 / 错题 / 收藏 / 准度 / 单题均耗时 / 总时长）
+                "today": review_stat(uid, day=t, **flt),
+                "sum": review_stat(uid, **flt),
             })
-
         if path == "/api/next":
             mode = g("mode", "mix")
             size = max(1, min(60, _int(g("size"), 10)))
             uid = need_uid(g("token"))
-            cond, args = build_where(g("module"), g("category"), g("kadian"))
+            # 自定义模式：mode_id 指向 modes 表，其 filters 覆盖 URL 上的同名维度
+            filters, mode_name = {}, ""
+            mid = (g("mode_id") or "").strip()
+            if mid:
+                try:
+                    mr = q_one("SELECT * FROM modes WHERE id=?", (int(mid),))
+                except (TypeError, ValueError):
+                    mr = None
+                if mr:
+                    mode_name = mr["name"]
+                    try:
+                        filters = json.loads(mr["filters"] or "{}")
+                    except ValueError:
+                        filters = {}
+                    mode = "custom"
+
+            def _f(k):
+                v = filters.get(k)
+                return str(v).strip() if v not in (None, "") else (g(k) or "").strip()
+
+            cond, args = build_where(_f("module"), _f("category"), _f("kadian"))
+            if _f("region"):
+                cond += " AND q.region=?"; args.append(_f("region"))
+            if _f("year"):
+                cond += " AND q.year=?"; args.append(_f("year"))
+            if _f("year_from"):
+                cond += " AND q.year>=?"; args.append(_f("year_from"))
+            if _f("year_to"):
+                cond += " AND q.year<=?"; args.append(_f("year_to"))
+            if _f("paper"):
+                cond += " AND q.paper=?"; args.append(_f("paper"))
+            if _f("origin"):
+                cond += " AND q.origin=?"; args.append(_f("origin"))
+            if _f("source"):
+                cond += " AND q.source=?"; args.append(_f("source"))
             ref = g("ref")
             # 跨次去重：exclude（近期已练过的 qid）只用于「新题」分支，
             # 绝不能用于复习/错题/收藏——那些队列里的题本来就是做过的，一排除就全空了。
             excl = g("exclude", "")
             excl_ids = [x for x in excl.split(",") if re.fullmatch(r"\d+", x.strip())][:500] if excl else []
             ea = args + excl_ids
-            # 进度行按需生成：LEFT JOIN 让没有进度行的题也视为「新题」，
-            # 不再依赖注册时预铺 2.7 万行空白记录（那是注册慢 + 写锁长的根源）
             J = "FROM qdb.questions q LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=?"
             NEW = "(s.qid IS NULL OR s.status='new')"
-            excl_clause = (f" AND q.qid NOT IN ({','.join('?' * len(excl_ids))})") if excl_ids else ""
+            excl_clause = (" AND q.qid NOT IN (%s)" % ",".join("?" * len(excl_ids))) if excl_ids else ""
             if mode == "ids":
-                # 按指定 id 取题（临时标记题复盘），保持传入顺序
                 ids = [int(x) for x in g("ids", "").split(",") if re.fullmatch(r"\d+", x.strip())][:200]
                 if not ids:
                     rows = []
                 else:
                     ph = ",".join("?" * len(ids))
-                    rows = q_all(f"SELECT * FROM qdb.questions WHERE id IN ({ph})", ids)
+                    rows = q_all("SELECT * FROM qdb.questions WHERE id IN (%s)" % ph, ids)
                     order = {int(x): i for i, x in enumerate(ids)}
                     rows.sort(key=lambda r: order.get(r["id"], 9999))
             elif mode == "material":
                 rows = q_all("SELECT * FROM qdb.questions WHERE material_ref=? ORDER BY id LIMIT ?", (ref, size))
             elif mode == "fav":
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE q.qid IN (SELECT qid FROM favorites WHERE user_id=?){cond}
-                                ORDER BY RANDOM() LIMIT ?""", (uid, uid, *args, size))
+                rows = q_all("SELECT q.* %s WHERE q.qid IN (SELECT qid FROM favorites WHERE user_id=?)%s "
+                             "ORDER BY RANDOM() LIMIT ?" % (J, cond), (uid, uid, *args, size))
+            elif mode == "ebbinghaus":
+                # 艾宾浩斯默认池 = 到期复习 ∪ 错题 ∪ 收藏（需求方口径）
+                rows = q_all("SELECT * FROM qdb.questions q WHERE q.qid IN ("
+                             "SELECT qid FROM srs WHERE user_id=? AND status!='new' AND due<=? "
+                             "UNION SELECT qid FROM srs WHERE user_id=? AND wrong>0 "
+                             "UNION SELECT qid FROM favorites WHERE user_id=?)%s "
+                             "ORDER BY RANDOM() LIMIT ?" % cond,
+                             (uid, today(), uid, uid, *args, size))
+            elif mode == "paper":
+                # 真题 / 模考：整卷按题号顺序取（限时与交卷由前端负责）
+                rows = q_all("SELECT * %s WHERE 1=1%s ORDER BY q.id LIMIT ?" % (J, cond), (uid, *args, size))
             elif mode == "wrongredo":
-                # 错题专项重练：只抽「待重练」的错题，随机打散
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE s.wrong>0 AND IFNULL(s.wb_status,'active')='active'{cond}
-                                ORDER BY RANDOM() LIMIT ?""", (uid, *args, size))
+                rows = q_all("SELECT q.* %s WHERE s.wrong>0 AND IFNULL(s.wb_status,'active')='active'%s "
+                             "ORDER BY RANDOM() LIMIT ?" % (J, cond), (uid, *args, size))
             elif mode == "wrong":
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE s.wrong>0{cond} ORDER BY s.wrong DESC, s.ease ASC LIMIT ?""",
-                             (uid, *args, size))
+                rows = q_all("SELECT q.* %s WHERE s.wrong>0%s ORDER BY s.wrong DESC, s.ease ASC LIMIT ?"
+                             % (J, cond), (uid, *args, size))
             elif mode == "review":
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE s.status!='new' AND s.due<=?{cond}
-                                ORDER BY s.due ASC, s.ease ASC LIMIT ?""", (uid, today(), *args, size))
+                rows = q_all("SELECT q.* %s WHERE s.status!='new' AND s.due<=?%s "
+                             "ORDER BY s.due ASC, s.ease ASC LIMIT ?" % (J, cond),
+                             (uid, today(), *args, size))
             elif mode == "mix":
-                # 重复练习题优先：答错 > 遗忘(lapses) > 到期复习（此池不受 exclude 限制，刚做错的也能立刻重练）；
-                # 新题仅作补充，且排除近期已练过的，避免无意义重复。
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE 1=1{cond} AND (s.wrong>0 OR s.lapses>0 OR (s.status!='new' AND s.due<=?))
-                                ORDER BY (CASE WHEN s.wrong>0 THEN 0 WHEN s.lapses>0 THEN 1 ELSE 2 END),
-                                         s.due ASC, RANDOM() LIMIT ?""", (uid, today(), *args, size))
+                # 重复练习题优先：答错 > 遗忘(lapses) > 到期复习；新题仅作补充且排除近期已练过
+                rows = q_all("SELECT q.* %s WHERE 1=1%s AND (s.wrong>0 OR s.lapses>0 OR "
+                             "(s.status!='new' AND s.due<=?)) "
+                             "ORDER BY (CASE WHEN s.wrong>0 THEN 0 WHEN s.lapses>0 THEN 1 ELSE 2 END), "
+                             "s.due ASC, RANDOM() LIMIT ?" % (J, cond), (uid, *args, today(), size))
                 if len(rows) < size:
-                    fill = q_all(f"""SELECT q.* {J}
-                                    WHERE 1=1{cond} AND {NEW}{excl_clause} ORDER BY RANDOM() LIMIT ?""",
-                                 (uid, *ea, size - len(rows)))
-                    rows += fill
-            else:  # new / study / exam
-                rows = q_all(f"""SELECT q.* {J}
-                                WHERE {NEW}{cond}{excl_clause} ORDER BY RANDOM() LIMIT ?""", (uid, *ea, size))
+                    rows += q_all("SELECT q.* %s WHERE 1=1%s AND %s%s ORDER BY RANDOM() LIMIT ?"
+                                  % (J, cond, NEW, excl_clause), (uid, *ea, size - len(rows)))
+            else:  # new / study / exam / custom
+                rows = q_all("SELECT q.* %s WHERE %s%s%s ORDER BY RANDOM() LIMIT ?"
+                             % (J, NEW, cond, excl_clause), (uid, *ea, size))
             if rows:
                 ensure_srs_rows(uid, [r["qid"] for r in rows])   # 抽到的题补齐进度行（一次事务）
-            return self._send(200, {"mode": mode, "count": len(rows),
+            return self._send(200, {"mode": mode, "mode_name": mode_name, "count": len(rows),
                                     "cards": [clean_card(r, reveal=False) for r in rows]})
-
+        if path == "/api/papers":
+            # 真题 / 模考选卷用；按题量降序
+            return self._send(200, {"rows": q_all(
+                "SELECT paper, COUNT(*) n, MIN(year) y, MIN(region) r, MIN(module) m "
+                "FROM qdb.questions WHERE paper!='' GROUP BY paper ORDER BY n DESC LIMIT ?",
+                (max(1, min(1000, _int(g("size"), 300))),))})
         if path == "/api/question":
             uid = need_uid(g("token"))
             r = q_one("SELECT * FROM qdb.questions WHERE id=?", (_int(g("id"), 0),))
@@ -1501,7 +1642,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "no api"})
 
     # ---------- POST API ----------
-    def _apply_grade(self, eqid, grade, uid=DEFAULT_UID, timeout=0, choice=None):
+    def _apply_grade(self, eqid, grade, uid=DEFAULT_UID, timeout=0, choice=None, elapsed=0, mode=""):
         """写入一次评分。含错题本状态机：连续 2 次自评「一般/熟悉」自动移出错题本。"""
         st = q_one("SELECT * FROM srs WHERE qid=? AND user_id=?", (eqid, uid))
         if not st:
@@ -1526,9 +1667,10 @@ class Handler(BaseHTTPRequestHandler):
                         WHERE qid=? AND user_id=?""",
                      (new["status"], new["ease"], new["interval"], new["repetitions"], new["lapses"],
                       new["due"], now(), correct, 0 if correct else 1, wb, streak, choice, eqid, uid))
-        db().execute("""INSERT INTO reviews(qid,user_id,grade,ts,interval_before,interval_after,ease,timeout)
-                        VALUES(?,?,?,?,?,?,?,?)""",
-                     (eqid, uid, grade, now(), before, new["interval"], new["ease"], 1 if timeout else 0))
+        db().execute("""INSERT INTO reviews(qid,user_id,grade,ts,interval_before,interval_after,ease,timeout,elapsed_ms,mode)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                     (eqid, uid, grade, now(), before, new["interval"], new["ease"],
+                      1 if timeout else 0, int(elapsed or 0), (mode or "")[:40]))
         return new
 
     def api_grade(self, p):
@@ -1539,6 +1681,11 @@ class Handler(BaseHTTPRequestHandler):
         uid = need_uid(p.get("token"))
         timeout = 1 if p.get("timeout") else 0
         choice = (p.get("choice") or "").strip()[:4] or None
+        try:
+            elapsed = max(0, min(3600000, int(p.get("elapsed") or 0)))   # 单题毫秒，1h 封顶
+        except (TypeError, ValueError):
+            elapsed = 0
+        mode = (p.get("mode") or "").strip()[:40]
         eqid = resolve_qid(qid_int)
         if not eqid:
             return self._send(404, {"error": "no such question"})
@@ -1547,9 +1694,238 @@ class Handler(BaseHTTPRequestHandler):
             ensure_srs_rows(uid, [eqid])
             st = q_one("SELECT * FROM srs WHERE qid=? AND user_id=?", (eqid, uid))
         with _LOCK:
-            new = self._apply_grade(eqid, grade, uid, timeout, choice)
+            new = self._apply_grade(eqid, grade, uid, timeout, choice, elapsed, mode)
             db().commit()
         return self._send(200, {"ok": True, "eqid": eqid, **(new or {})})
+
+    # ---------- v2：多设备进度 + 自定义模式 ----------
+    # 每台设备各自持有一份 users.db（本机=唯一真相源）；GitHub 只承载"每台设备自己那份"进度文件，
+    # 所以 git 层永不冲突。合并由用户在设置页手动触发，绝不自动覆盖 —— 详见 progress_sync 模块头注。
+    def api_v2_get(self, path, g):
+        # 设备级接口（device / modes / peers / trash）不需要 token；涉及某账号进度的分支各自解析
+        if path == "/api/device/info":
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            return self._send(200, {"device": d, "peers": progress_sync.list_peers(db()),
+                                    "trash": progress_sync.trash_count(db())})
+        if path == "/api/progress/export":
+            uid = need_uid(g("token"))
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            snap = progress_sync.export_snapshot(db(), uid, d,
+                                                 modes=progress_sync.modes_list(db()), now=now())
+            return self._send(200, {"snapshot": snap, "rows": len(snap["srs"])})
+        if path == "/api/progress/peers":
+            return self._send(200, {"peers": progress_sync.list_peers(db())})
+        if path == "/api/progress/diff":
+            uid = need_uid(g("token"))
+            dev = (g("peer") or "").strip()
+            if not dev:
+                return self._send(400, {"error": "peer required"})
+            return self._send(200, progress_sync.diff(
+                db(), uid, dev, limit=max(1, min(5000, _int(g("limit"), 2000)))))
+        if path == "/api/trash":
+            return self._send(200, {"count": progress_sync.trash_count(db()),
+                                    "rows": progress_sync.trash_list(
+                                        db(), max(1, min(1000, _int(g("limit"), 200))))})
+        if path == "/api/github/config":
+            return self._send(200, github_sync.public_config(db()))
+        if path == "/api/github/list":
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            try:
+                return self._send(200, github_sync.list_remote(github_sync.get_config(db()), d["id"]))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        if path == "/api/import/mine":
+            return self.api_import_mine(g)
+        if path == "/api/modes":
+            return self._send(200, {"rows": progress_sync.modes_list(db())})
+        return self._send(404, {"error": "no route"})
+
+    def api_device_hello(self, p):
+        """登记/取回本机设备身份（客户端首次启动调一次，之后随 users.db 走）。"""
+        platform = str(p.get("platform") or sys.platform)[:32]
+        name = (p.get("name") or "").strip()[:40] or None
+        d = progress_sync.get_device(db(), now(), name, platform)
+        return self._send(200, {"device": d})
+
+    def api_progress_import(self, p):
+        """导入别台设备的进度快照（只存为对端缓存，不动本机进度）。"""
+        try:
+            r = progress_sync.import_peer(db(), p.get("snapshot"), now())
+        except (ValueError, TypeError) as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(200, dict(ok=True, peers=progress_sync.list_peers(db()), **r))
+
+    def api_progress_merge(self, p):
+        """按用户取舍写回本机。decisions=[{qid,action:'local'|'peer'}]；旧值进垃圾箱。"""
+        uid = need_uid(p.get("token"))
+        dev = str(p.get("peer") or "").strip()
+        if not dev:
+            return self._send(400, {"error": "peer required"})
+        decisions = p.get("decisions")
+        if not isinstance(decisions, list):
+            return self._send(400, {"error": "decisions must be list"})
+        r = progress_sync.merge_apply(db(), uid, dev, decisions[:5000], now())
+        return self._send(200, dict(ok=True, diff=progress_sync.diff(db(), uid, dev)["counts"], **r))
+
+    def api_trash_purge(self, p):
+        """清进度垃圾箱：给 ids 按条清，不给则全清。"""
+        ids = p.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            return self._send(400, {"error": "ids must be list"})
+        n = progress_sync.trash_purge(db(), ids)
+        return self._send(200, {"ok": True, "purged": n,
+                                "count": progress_sync.trash_count(db())})
+
+    def api_modes_save(self, p):
+        try:
+            row = progress_sync.modes_save(db(), p.get("name"), p.get("filters") or {}, now())
+        except (ValueError, TypeError) as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(200, {"ok": True, "mode": row, "rows": progress_sync.modes_list(db())})
+
+    def api_modes_delete(self, p):
+        try:
+            n = progress_sync.modes_delete(db(), p.get("id"))
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "id required"})
+        return self._send(200, {"ok": True, "deleted": n, "rows": progress_sync.modes_list(db())})
+    # ---------- v2：GitHub 进度搬运 ----------
+    def api_github_config(self, p):
+        github_sync.save_config(db(), p or {})
+        return self._send(200, {"ok": True, "config": github_sync.public_config(db())})
+
+    def api_github_test(self, p):
+        """探活：校验 token / 仓 / 写权限。读公开仓时 token 可留空。"""
+        try:
+            return self._send(200, github_sync.whoami(github_sync.get_config(db())))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+
+    def api_github_push(self, p):
+        """上传本机那一份进度（只写 dev-<本机id>.json，绝不碰别人的文件）。"""
+        uid = need_uid(p.get("token"))
+        cfg = github_sync.get_config(db())
+        d = progress_sync.get_device(db(), now(), platform=sys.platform)
+        snap = progress_sync.export_snapshot(db(), uid, d, modes=progress_sync.modes_list(db()), now=now())
+        try:
+            r = github_sync.put_snapshot(cfg, d, snap)
+        except Exception as e:
+            r = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        return self._send(200, r)
+
+    def api_github_pull(self, p):
+        """拉别台设备的进度 → 存成对端缓存。不自动合并，合并仍需用户在设置页手动点。"""
+        cfg = github_sync.get_config(db())
+        d = progress_sync.get_device(db(), now(), platform=sys.platform)
+        try:
+            lst = github_sync.list_remote(cfg, d["id"])
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        if not lst.get("ok"):
+            return self._send(200, lst)
+        out = {"ok": True, "pulled": [], "errors": []}
+        for it in lst.get("files") or []:
+            try:
+                r = progress_sync.import_peer(db(), github_sync.fetch_snapshot(cfg, it), now())
+                out["pulled"].append({"device_id": r["device_id"], "rows": r["rows"]})
+            except Exception as e:
+                out["errors"].append({"name": it.get("name"), "error": "%s: %s" % (type(e).__name__, e)})
+        out["peers"] = progress_sync.list_peers(db())
+        return self._send(200, out)
+
+
+    # ---------- v2：题目导入 ----------
+    def api_import_blob(self, path, query):
+        """文件 / 图片原始字节 → 抽文本 → 切题草稿（只返回，不写库）。
+
+        POST /api/import/file?name=xx.docx    POST /api/import/ocr?name=xx.png
+        不要求 token：抽题是纯读取，写库才在 /api/import/save 校验身份。
+        """
+        qs = urllib.parse.parse_qs(query)
+        name = (qs.get("name") or [""])[0] or ("photo.png" if path.endswith("/ocr") else "upload.txt")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._send(400, {"error": "空文件"})
+        if n > 40 * 1024 * 1024:
+            return self._send(413, {"error": "文件超过 40MB"})
+        data = self.rfile.read(n)
+        try:
+            r = import_qa.extract_text(name, data, OCRBIN)
+        except (ValueError, RuntimeError) as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        text = r.get("text") or ""
+        hint, items = import_qa.split_questions_ex(text)
+        return self._send(200, {"ok": True, "kind": r.get("kind"), "name": name,
+                                "chars": len(text), "text": text[:20000],
+                                "warning": r.get("warning") or "",
+                                "paper_hint": hint,
+                                "count": len(items), "items": items})
+
+    def api_import_save(self, p):
+        """导入草稿 → 入库（origin='mine'，source='自建'）。items 里可覆盖题干/选项/答案/解析。"""
+        need_uid(p.get("token"))
+        items = p.get("items")
+        if not isinstance(items, list) or not items:
+            return self._send(400, {"error": "items 不能为空"})
+        meta = {k: (p.get(k) or "") for k in
+                ("module", "category", "kadian", "region", "year", "paper")}
+        ids, skipped = [], []
+        with _LOCK:
+            for i, it in enumerate(items[:300]):
+                try:
+                    stem = (it.get("stem") or "").strip()
+                    if not stem:
+                        skipped.append({"i": i, "why": "题干为空"})
+                        continue
+                    opts = [{"key": str(o.get("key") or "").upper()[:1],
+                             "label": plain_text(o.get("html") or o.get("label") or ""),
+                             "html": o.get("html") or o.get("label") or "",
+                             "is_answer": False}
+                            for o in (it.get("options") or []) if o.get("key")]
+                    vals = dict(meta)
+                    vals["stem"] = stem
+                    for k in ("answer", "analysis", "material"):
+                        if it.get(k) is not None:
+                            vals[k] = it.get(k) or ""
+                    vals["answer"] = re.sub(r"[^A-F]", "", (vals.get("answer") or "").upper())
+                    qt = (it.get("qtype") or "single").lower()
+                    if qt not in ("single", "multi", "judge"):
+                        qt = "single"
+                    new_id, qid = insert_mine(vals, opts, qt)
+                    ids.append({"id": new_id, "qid": qid})
+                except Exception as e:
+                    skipped.append({"i": i, "why": "%s: %s" % (type(e).__name__, e)})
+        return self._send(200, {"ok": True, "inserted": len(ids), "skipped": skipped,
+                                "items": ids, "paper": meta.get("paper", "")})
+
+    def api_import_mine(self, g):
+        """我上传的题目列表（支持关键词 / 模块 / 试卷筛选）。"""
+        page = max(1, _int(g("page"), 1))
+        size = max(1, min(100, _int(g("size"), 30)))
+        uid = need_uid(g("token"))
+        cond, args = ["q.origin='mine'"], []
+        if g("module"):
+            cond.append("q.module=?"); args.append(g("module"))
+        if g("paper"):
+            cond.append("q.paper=?"); args.append(g("paper"))
+        kw = (g("q") or "").strip()
+        if kw:
+            cond.append("(q.stem LIKE ? OR q.qid LIKE ?)"); args += ["%" + kw + "%"] * 2
+        w = " AND ".join(cond)
+        total = q_one("SELECT COUNT(*) n FROM qdb.questions q WHERE " + w, tuple(args))["n"]
+        rows = q_all("SELECT q.id,q.qid,q.module,q.category,q.kadian,q.region,q.year,q.paper,"
+                     "q.answer,q.qtype,q.has_image,q.created_at,"
+                     "IFNULL(s.status,'new') status FROM qdb.questions q "
+                     "LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=? WHERE " + w +
+                     " ORDER BY q.id DESC LIMIT ? OFFSET ?",
+                     (uid, *args, size, (page - 1) * size))
+        papers = q_all("SELECT paper, COUNT(*) n FROM qdb.questions WHERE origin='mine' "
+                       "AND paper!='' GROUP BY paper ORDER BY n DESC LIMIT 50")
+        return self._send(200, {"total": total, "page": page, "size": size,
+                                "rows": rows, "papers": papers})
+
 
     # ---------- 平板同步：题库（整库）+ 学习状态（JSON） ----------
     def api_sync_info(self):
@@ -1728,24 +2104,8 @@ class Handler(BaseHTTPRequestHandler):
                 db().execute("UPDATE qdb.questions SET " + ",".join(sets) + " WHERE id=?", tuple(args))
                 db().commit()
                 return self._send(200, {"ok": True, "id": qid_int, "qid": r["qid"]})
-            qid = _new_my_qid()
-            refs = extract_imgs(vals.get("stem", ""))
-            db().execute("""INSERT INTO qdb.questions
-                (qid,module,category,kadian,region,year,paper,ask_model,reasoning,fastest,pitfalls,mother,
-                 stem,options,answer,analysis,material,material_ref,doubt,related,img_refs,has_image,
-                 path,freq,qtype,source,n_paper,origin,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (qid, vals.get("module", ""), vals.get("category", ""), vals.get("kadian", ""),
-                          vals.get("region", ""), vals.get("year", ""), vals.get("paper", ""),
-                          vals.get("ask_model", ""), vals.get("reasoning", ""), vals.get("fastest", ""),
-                          vals.get("pitfalls", ""), vals.get("mother", ""), vals.get("stem", ""),
-                          json.dumps(opts or [], ensure_ascii=False), vals.get("answer", ""),
-                          vals.get("analysis", ""), vals.get("material", ""), "", "", "",
-                          refs, 1 if refs else 0,
-                          "", 1, "single", "自建", 1, "mine", now(), now()))
-            db().commit()
-            new = q_one("SELECT id FROM qdb.questions WHERE qid=?", (qid,))
-        return self._send(200, {"ok": True, "id": new["id"], "qid": qid})
+            new_id, qid = insert_mine(vals, opts)
+        return self._send(200, {"ok": True, "id": new_id, "qid": qid})
 
     def api_manage_delete(self, p):
         need_uid(p.get("token"))

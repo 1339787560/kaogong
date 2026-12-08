@@ -14,8 +14,10 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
-        // 平板基本只有 arm64；同时留 armeabi-v7a 兜底老平板
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        // Chaquopy 16.1 的 Python 3.12 只提供 arm64-v8a / x86_64，没有 32 位 armeabi-v7a 运行时
+        // （mac 侧当年 buildPython 是 3.9，那时 32 位可用）。现代平板都是 arm64，故只打 arm64；
+        // 若真要兜 32 位老设备，把 version 改回 "3.11" 并恢复 armeabi-v7a。
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     buildTypes {
@@ -36,8 +38,11 @@ android {
 
 chaquopy {
     defaultConfig {
-        // 用本机 python3 的版本（3.9）产出 Android 端解释器
-        buildPython("/usr/bin/python3")
+        // 宿主机 Python（用来跑 Chaquopy 构建脚本）与 App 内 Python 版本都钉 3.12：
+        // macOS 侧原来是 /usr/bin/python3（3.9）；Windows 侧本机是 D:\Compiler\python（3.12.3）。
+        // Chaquopy 16.1.0 支持 3.8–3.12，故 3.12 可用。
+        version = "3.12"
+        buildPython("D:/Compiler/python/python.exe")
     }
     sourceSets {
         getByName("main") {
