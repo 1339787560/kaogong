@@ -151,15 +151,17 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 .spacer { flex: 1; }
 
 /* ⓘ 提示：替代页面上的长段说明文字 */
-.info {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 1.2em; height: 1.2em; margin-left: 4px; border-radius: 50%;
-  border: 1px solid var(--muted); color: var(--muted);
-  font-size: .72em; line-height: 1; cursor: pointer; vertical-align: middle;
-  /* 移动端长按会弹系统「选择/复制/搜索」菜单，挡住我们自己的气泡 —— 全部关掉 */
-  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
-  -webkit-tap-highlight-color: transparent;
+/* 提示锚点：不可见，只带走 data-tip（感叹号已移除） */
+.tip-anchor { display: none; }
+
+/* 提示的触发文本：标题与设置项名称。禁止移动端长按选词/拷贝 ——
+   否则系统菜单会盖住我们自己的气泡，长按 2 秒也就按不出来了。 */
+h2, .set-row .label, [data-tip] {
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
 }
+/* 标题上给一点可感知的提示：悬浮/长按时轻微变色 */
+h2:hover, .set-row .label:hover { color: var(--accent); }
 .tip-pop {
   position: fixed; z-index: 90; max-width: 300px;
   background: var(--panel); color: var(--text); border: 1px solid var(--line);
@@ -287,11 +289,16 @@ h2, .set-row .label { -webkit-touch-callout: none; }
 }
 .stat .n { font-size: .8em; color: var(--muted); }
 
-.heat { display: flex; gap: 3px; overflow-x: auto; padding-bottom: 4px; }
-.heat .col { display: flex; flex-direction: column; gap: 3px; align-items: center; }
-.heat .dl { font-size: .58em; color: var(--muted); font-weight: 400; white-space: nowrap; }
+/* 学习热力图：按月分块的小日历（7 列 × 5~6 行），不再是一条 120 格的长龙 */
+.heat { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+.hm-month { flex: 0 0 auto; }
+.hm-t { font-size: .72em; color: var(--muted); margin-bottom: 5px; }
+.hm-w, .hm-g { display: grid; grid-template-columns: repeat(7, 13px); gap: 3px; }
+.hm-w { margin-bottom: 3px; }
+.hm-w b { font-size: .55em; color: var(--muted); font-weight: 400; text-align: center; line-height: 1; }
+.hm-g i.pad { background: transparent; border-color: transparent; }
 .heat i {
-  width: 11px; height: 11px; border-radius: 2px; background: var(--panel2);
+  width: 13px; height: 13px; border-radius: 3px; background: var(--panel2);
   display: block; border: 1px solid var(--line);
 }
 .heat i[data-lv="1"] { background: #bbf7d0; border-color: #86efac; }

@@ -101,47 +101,52 @@ function toast(msg) {
   toast._t = setTimeout(() => { el.hidden = true; }, 1900);
 }
 function tipClose() { if (_tip) { _tip.el.remove(); _tip = null; } }
-function showTip(host) {
-  if (_tip && _tip.host === host) return;
+/* 谁是提示的触发者：带 data-tip 的元素，或标题 / 设置项左侧名称文本。
+   刻意**不含** select / input / button —— 否则点下拉框也会弹气泡，很难用。 */
+function tipOf(el) {
+  if (!el || !el.closest) return null;
+  const host = el.closest('[data-tip], h2, .set-row .label');
+  if (!host) return null;
+  const a = host.querySelector('.tip-anchor');
+  const text = host.getAttribute('data-tip') || (a && a.getAttribute('data-tip')) || '';
+  return text ? { host: host, text: text, key: host } : null;
+}
+
+function showTip(host, text) {
+  const t = text == null ? (host.getAttribute('data-tip') || '') : text;
+  if (_tip && _tip.host === host && _tip.text === t) return;
   tipClose();
   const pop = document.createElement('div');
   pop.className = 'tip-pop';
-  pop.textContent = host.getAttribute('data-tip') || '';
+  pop.textContent = t;
   document.body.appendChild(pop);
   const r = host.getBoundingClientRect();
   pop.style.left = Math.max(8, Math.min(r.left - 24, window.innerWidth - pop.offsetWidth - 12)) + 'px';
   pop.style.top = Math.min(r.bottom + 8, window.innerHeight - pop.offsetHeight - 12) + 'px';
-  _tip = { el: pop, host: host };
+  _tip = { el: pop, host: host, text: t };
 }
 
-// 点击（触屏）/ 悬停（鼠标）都能出提示
-document.addEventListener('click', function (e) {
-  const host = e.target.closest && e.target.closest('.info');
-  if (!host) { tipClose(); return; }
-  e.preventDefault(); e.stopPropagation();
-  if (_tip && _tip.host === host) { tipClose(); return; }
-  showTip(host);
-}, true);
+// PC：悬浮在标题 / 名称文本上出气泡；点空白处关闭
 document.addEventListener('mouseover', function (e) {
-  const host = e.target.closest && e.target.closest('.info');
-  if (host) showTip(host);
+  const t = tipOf(e.target);
+  if (t) showTip(t.host, t.text);
 });
 document.addEventListener('mouseout', function (e) {
-  const host = e.target.closest && e.target.closest('.info');
-  if (host && _tip && _tip.host === host) tipClose();
+  const t = tipOf(e.target);
+  if (t && _tip && _tip.host === t.host) tipClose();
 });
+document.addEventListener('click', function (e) {
+  if (!tipOf(e.target)) tipClose();
+}, true);
 
 /* 移动端：ⓘ 太小不好点 → 长按「ⓘ 或它左边的名称文本」2 秒弹提示；
    PC 端仍走 hover。长按触发后吞掉随后的 click，避免刚弹出就被关掉。 */
 let _lpT = null, _lpShown = false;
 document.addEventListener('touchstart', function (e) {
-  const t = e.target;
-  const host = t.closest && t.closest('.info, h2, .set-row .label');
-  if (!host) return;
-  const box = host.classList.contains('info') ? host : host.querySelector('.info');
-  if (!box) return;
+  const t = tipOf(e.target);
+  if (!t) return;
   clearTimeout(_lpT); _lpShown = false;
-  _lpT = setTimeout(function () { _lpShown = true; showTip(box); }, 2000);
+  _lpT = setTimeout(function () { _lpShown = true; showTip(t.host, t.text); }, 2000);
 }, { passive: true });
 document.addEventListener('touchend', function (e) {
   clearTimeout(_lpT);
@@ -181,7 +186,8 @@ function sheet(title, items, onPick) {
   }));
   document.body.appendChild(mask);
 }
-const I = tip => '<span class="info" data-tip="' + esc(tip) + '">i</span>';
+// 提示锚点：**不画任何图标**，只承载 data-tip；气泡由「悬浮 h2 / 设置项名称文本」触发。
+const I = tip => '<i class="tip-anchor" data-tip="' + esc(tip) + '"></i>';
 
 // ---------------- 路由 ----------------
 function go(h) { if (location.hash === h) route(); else location.hash = h; }
@@ -842,18 +848,33 @@ async function renderProgress() {
   $('#f-mod').onchange = load;
   await load();
 
-  const hm = await api('/api/heatmap?days=120');
+  const hm = await api('/api/heatmap?days=180');
   const days = hm.days || [];
   const max = days.reduce((a, d) => Math.max(a, d.n), 0) || 1;
-  // 日期标注：每月 1 号必标，另外每 14 天补一个，否则手机上完全看不出时间轴
-  $('#heat').innerHTML = days.length
-    ? days.map(function (d, i) {
-      const lv = d.n === 0 ? 0 : Math.min(4, Math.ceil(d.n / max * 4));
-      const dt = new Date(d.d + 'T00:00:00');
-      const show = (dt.getDate() === 1) || i === 0 || (i % 14 === 0);
-      const lbl = show ? '<b class="dl">' + (dt.getMonth() + 1) + '/' + dt.getDate() + '</b>' : '';
-      return '<div class="col" title="' + esc(d.d) + '：' + d.n + ' 题">' +
-        '<i data-lv="' + lv + '"></i>' + lbl + '</div>';
+  // 按月给：每个月一块小日历（7 列 × 5~6 行），比 120 个格子排成一条长龙好读得多
+  const lvOf = n => (n === 0 ? 0 : Math.min(4, Math.ceil(n / max * 4)));
+  const WD = ['一', '二', '三', '四', '五', '六', '日'];
+  const months = [];
+  days.forEach(function (d) {
+    const key = d.d.slice(0, 7);
+    let m = months.filter(x => x.key === key)[0];
+    if (!m) { m = { key: key, y: +d.d.slice(0, 4), mo: +d.d.slice(5, 7), list: [] }; months.push(m); }
+    m.list.push(d);
+  });
+  $('#heat').innerHTML = months.length
+    ? months.map(function (m) {
+      const lead = (new Date(m.y, m.mo - 1, 1).getDay() + 6) % 7;   // 周一为首列
+      const dim = new Date(m.y, m.mo, 0).getDate();                  // 当月天数
+      const arr = new Array(lead + dim).fill(null);
+      m.list.forEach(function (d) { arr[lead + (+d.d.slice(8, 10)) - 1] = d; });
+      while (arr.length % 7) arr.push(null);
+      const cells = arr.map(function (d) {
+        if (!d) return '<i class="pad"></i>';
+        return '<i data-lv="' + lvOf(d.n) + '" title="' + esc(d.d) + '：' + d.n + ' 题"></i>';
+      }).join('');
+      return '<div class="hm-month"><div class="hm-t">' + m.y + '/' + m.mo + '</div>' +
+        '<div class="hm-w">' + WD.map(w => '<b>' + w + '</b>').join('') + '</div>' +
+        '<div class="hm-g">' + cells + '</div></div>';
     }).join('')
     : '<div class="empty">还没有学习记录</div>';
 
