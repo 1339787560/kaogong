@@ -2,7 +2,8 @@
 
 | 版本 | 文件 | 大小 | 说明 |
 |---|---|---|---|
-| **v0.0.2** | `v0.0.2/kaogong-v0.0.2.apk` | 138.4 MB | **下载即用**：题库 + 图片包全部内置，装完断网也能刷题看图 |
+| **v0.0.3** | `v0.0.3/kaogong-v0.0.3.apk` | 136.9 MB | **下载即用**：题库 + 图片全内置；图片包为单文件 pack（seek 取图，比 zip 快 2×，零重编码） |
+| v0.0.2 | `v0.0.2/kaogong-v0.0.2.apk` | 138.4 MB | 图片包内置（zip） |
 | v0.0.1 | `v0.0.1/kaogong-v0.0.1.apk` | 50.8 MB | 旧版；图片需电脑在同一局域网回源 |
 
 - 包名 `com.hanhan.kaogong` · minSdk 24 · targetSdk 34 · **arm64-v8a**（Chaquopy 的 Python 3.12 无 32 位运行时）
@@ -22,7 +23,7 @@
 ```powershell
 # 0) 图片包（92.7MB 二进制不入库，需先准备 90-图片 再生成）
 cd GongkaoNaoku
-python make_images_zip.py      # → android/app/src/main/assets/images.zip
+python make_images_pack.py     # → android/app/src/main/assets/images.pack
 
 # 1) 同步源码到安卓工程
 copy static\*.js ..\android\app\src\main\assets\static\
