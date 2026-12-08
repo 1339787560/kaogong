@@ -35,26 +35,53 @@ IMG_ROOT = (_LOCAL_IMG if os.path.isdir(_LOCAL_IMG)
 
 # 内置图片包：把 90-图片 打成 zip 放进 APK assets，Android 首启复制到数据目录。
 # 缺图时**先读它** —— 这样离线也能看图，不再依赖「电脑回源」（「下载即用」的关键）。
-IMG_ZIP = os.path.join(DATA_DIR, "images.zip")
-_zip_lock = threading.Lock()
-_zip_obj = [None]
+# 格式：["KGI1" 4B][索引长度 uint32][gzip(JSON: name -> [offset, length])][图片字节...]
+# 用「单文件 + 偏移索引」而不是 zip：39200 个 zip 条目会带 5.7MB 结构性开销
+# （文件名在本地头和中央目录各存一次），而这个开销在 APK 里又被 aapt 压掉大半，
+# 所以换 pack 对 APK 只省 ~1.5MB；真正的好处是一次 seek 就能取图（zip 要先查中央目录）。
+IMG_PACK = os.path.join(DATA_DIR, "images.pack")
+IMAGES_OLD_ZIP = os.path.join(DATA_DIR, "images.zip")     # 老版本兼容
+_pack_lock = threading.Lock()
+_pack = [None]      # (fileobj, index dict, payload_base)
 
 
-def zip_image(rel):
-    """从内置图片包取一张图；没有就返回 None（文件名用 / 分隔，与 URL 一致）。"""
-    if not os.path.isfile(IMG_ZIP):
-        return None
-    try:
-        with _zip_lock:
-            if _zip_obj[0] is None:
-                import zipfile
-                _zip_obj[0] = zipfile.ZipFile(IMG_ZIP)
-            z = _zip_obj[0]
-        return z.read(rel.replace(os.sep, "/"))
-    except KeyError:
-        return None          # 包里没有这张（少见），回落电脑回源
-    except Exception:
-        return None
+def _open_pack():
+    with _pack_lock:
+        if _pack[0] is None:
+            with open(IMG_PACK, "rb") as f:
+                if f.read(4) != b"KGI1":
+                    raise ValueError("bad pack magic")
+                import struct
+                n = struct.unpack("<I", f.read(4))[0]
+                idx = json.loads(gzip.decompress(f.read(n)).decode("utf-8"))
+                _pack[0] = (open(IMG_PACK, "rb"), idx, 8 + n)
+        return _pack[0]
+
+
+def pack_image(rel):
+    """从内置图片包取一张图；没有就返回 None（名字用 / 分隔，与 URL 一致）。"""
+    rel = rel.replace(os.sep, "/")
+    if os.path.isfile(IMG_PACK):
+        try:
+            f, idx, base = _open_pack()
+            ent = idx.get(rel)
+            if not ent:
+                return None
+            f.seek(base + ent[0])
+            return f.read(ent[1])
+        except KeyError:
+            return None
+        except Exception:
+            pass
+    # 老版本（v0.0.2 及以前）装的是 images.zip，保留兼容
+    if os.path.isfile(IMAGES_OLD_ZIP):
+        try:
+            import zipfile
+            with zipfile.ZipFile(IMAGES_OLD_ZIP) as z:
+                return z.read(rel)
+        except Exception:
+            return None
+    return None
 STATIC = os.environ.get("KG_STATIC") or os.path.join(HERE, "static")
 
 # 热更新：KG_HOT 指向设备上的可写目录（Android = getExternalFilesDir()/hot，adb 可写）。
@@ -1107,7 +1134,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, {"error": "forbidden"})
             if not os.path.exists(fp):
                 # ① 内置图片包（离线可用，发布版的主力路径）
-                data = zip_image(rel)
+                data = pack_image(rel)
                 if data:
                     ct = mimetypes.guess_type(rel)[0] or "image/webp"
                     return self._send(200, data, ct,

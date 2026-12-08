@@ -29,5 +29,6 @@ android/app/src/main/assets/seed/kaogong.db
 # 旧前端（v1）对照副本，功能重写期间保留，不入库
 GongkaoNaoku/static.v1-backup/
 
-# 内置图片包（92.7MB 二进制，由 tools/make_images_zip.py 生成，不入库）
+# 内置图片包（87.6MB 二进制，由 make_images_pack.py 生成，不入库）
+android/app/src/main/assets/images.pack
 android/app/src/main/assets/images.zip
