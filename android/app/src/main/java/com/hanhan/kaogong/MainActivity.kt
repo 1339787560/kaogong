@@ -9,8 +9,6 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
-import android.view.Menu
-import android.view.MenuItem
 import android.view.View
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -68,6 +66,8 @@ class MainActivity : Activity() {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             webViewClient = WebViewClient()
+            // 去掉 ActionBar 后，原生动作（同步题库 / 更新题库 / 重载）改由网页设置页经此桥调用
+            addJavascriptInterface(Bridge(), "KaogongNative")
         }
         box.addView(web, FrameLayout.LayoutParams(-1, -1))
 
@@ -392,23 +392,27 @@ class MainActivity : Activity() {
         android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
     }
 
-    // ---------------- 菜单 / 返回键 ----------------
-
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menu.add(0, 1, 0, "从电脑同步")
-        menu.add(0, 2, 1, "从 GitHub 更新题库")
-        menu.add(0, 3, 2, "重新加载页面")
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        when (item.itemId) {
-            1 -> askSync()
-            2 -> githubBank()
-            3 -> web.reload()
+    // ---------------- 原生动作（网页侧「设置 → 安卓原生」调用） ----------------
+    // 2026-12-08：去掉顶部 ActionBar（AndroidManifest 已改 NoActionBar），让刷题页占满整屏；
+    // 原三点菜单里的三项改由网页设置页调用，名字与 static/app.js 的 KaogongNative 对应。
+    inner class Bridge {
+        @android.webkit.JavascriptInterface
+        fun syncFromPc() {
+            runOnUiThread { askSync() }
         }
-        return true
+
+        @android.webkit.JavascriptInterface
+        fun updateBankFromGithub() {
+            runOnUiThread { githubBank() }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun reloadPage() {
+            runOnUiThread { web.reload() }
+        }
     }
+
+    // ---------------- 返回键 ----------------
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
