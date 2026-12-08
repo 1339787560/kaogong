@@ -38,14 +38,26 @@ def _load(data_dir, static_dir, remote_base="", hot_dir=""):
     #   hot/static/ → 前端（server 侧「热更优先、内置兜底」）
     #   hot/py/     → Python 后端（插 sys.path 最前，覆盖打进 APK 的旧代码）
     os.environ["KG_HOT"] = hot_dir or ""
-    if hot_dir:
-        py_dir = os.path.join(hot_dir, "py")
-        if os.path.isdir(py_dir):
-            _use_hot_python(py_dir)
+    py_dir = os.path.join(hot_dir, "py") if hot_dir else ""
+    if py_dir and os.path.isdir(py_dir):
+        _use_hot_python(py_dir)
     os.environ["KG_BIND"] = "127.0.0.1"
     os.environ["KG_SINGLE_USER"] = "1"
     os.environ["KG_REMOTE_BASE"] = (remote_base or "").rstrip("/")
-    import server
+    try:
+        import server
+    except Exception:
+        # 热更的 Python 有问题 → 自动摘掉 finder 回退内置，绝不让 App 变砖。
+        # 实测：把 server.py 放进 hot/py 会起不来（它用 __file__ 派生 HERE/VAULT_ROOT，
+        # 从 hot/py 加载时这些路径全错）。hot/py 只适合放辅助模块。
+        if not py_dir:
+            raise
+        sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != "_HotFinder"]
+        for name in [n for n, m in list(sys.modules.items())
+                     if str(getattr(m, "__file__", "")).startswith(py_dir)]:
+            sys.modules.pop(name, None)
+        sys.path = [x for x in sys.path if x != py_dir]
+        import server
     _server = server
     return server
 

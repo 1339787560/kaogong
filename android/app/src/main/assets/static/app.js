@@ -13,12 +13,25 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pad2 = n => String(n).padStart(2, '0');
 const mmss = ms => { const s = Math.max(0, Math.round((ms || 0) / 1000)); return Math.floor(s / 60) + ':' + pad2(s % 60); };
-const durText = ms => { const s = Math.max(0, Math.round((ms || 0) / 1000));
-  const m = Math.floor(s / 60); return m ? (m + ' 分 ' + (s % 60) + ' 秒') : (s + ' 秒'); };
+// 时长文本要能塞进一张统计卡里一行显示：去掉空格、超 1 小时用「时」，
+// 否则「4 分 49 秒」在窄卡里会折成两行把卡片撑高。
+const durText = ms => {
+  const t = Math.max(0, Math.round((ms || 0) / 1000));
+  if (t < 60) return t + '秒';
+  const m = Math.floor(t / 60), h = Math.floor(m / 60);
+  if (h) return h + '时' + (m % 60) + '分';
+  return m + '分' + (t % 60) + '秒';
+};
 const pct = (a, b) => (!b ? '0%' : (Math.round(a * 1000 / b) / 10) + '%');
 
 // ---------------- 设置（本地） ----------------
-const CFG_DEF = { fs: 16, theme: 'light', sound: true, size: 20, revealNow: false, pinList: true };
+// 浅色两套（珊瑚宫为主）、深色两套（芙宁娜 / 奥黛塔），原有 浅/深/护眼 全部保留。
+const THEMES = [
+  ['kokomi', '珊瑚宫 · 浅'], ['furina', '芙宁娜 · 深'], ['odette', '奥黛塔 · 深'],
+  ['light', '浅色（原）'], ['dark', '深色（原）'], ['sepia', '护眼（原）'],
+];
+const CFG_DEF = { fs: 16, theme: 'kokomi', sound: true, size: 20, revealNow: false,
+                  pinList: true, pcBase: '' };
 let CFG = Object.assign({}, CFG_DEF);
 try { Object.assign(CFG, JSON.parse(localStorage.getItem('kg2_cfg') || '{}')); } catch (e) { }
 function saveCfg() {
@@ -403,14 +416,16 @@ function renderQList() {
   box.innerHTML = s.cards.map((c, i) => {
     const st = stOf(c);
     const mark = st === 'right' ? '✓' : st === 'wrong' ? '✗' : st === 'partial' ? '◐' : st === 'answered' ? '?' : '';
+    // 角标单独成元素、绝对定位到右下角：不再参与行内排版，按钮尺寸恒定。
     return '<div class="pnum' + (i === s.idx ? ' cur' : '') + '" data-st="' + st + '" data-i="' + i + '">' +
-      (i + 1) + (mark ? '<br>' + mark : '') + '</div>';
+      '<span class="no">' + (i + 1) + '</span>' +
+      (mark ? '<i class="mk">' + mark + '</i>' : '') + '</div>';
   }).join('');
   const cnt = $('#pcnt'); if (cnt) cnt.textContent = s.cards.length + ' 题';
   $$('.pnum', box).forEach(el => el.addEventListener('click', () => {
     const i = +el.getAttribute('data-i');
     if (i === s.idx) return;
-    s.idx = i; s.qStart = Date.now();
+    s.idx = i; s.qStart = Date.now(); s.curMs = 0;   // 漏了 curMs=0 会让「本题用时」等于总时长
     $('#plist').classList.remove('open');
     renderQList(); renderQ();
   }));
@@ -871,12 +886,15 @@ async function renderSettings() {
   const native = window.KaogongNative || null;
 
   app.innerHTML =
-    '<h2>设置</h2>' +
+    '<h2>外观</h2>' +
     '<div class="card">' +
     setRow('字号', sel([[14, '小'], [16, '中'], [18, '大'], [20, '特大']], CFG.fs, 's-fs')) +
-    setRow('夜间模式与样式', sel([['light', '浅色'], ['dark', '深色'], ['sepia', '护眼']], CFG.theme, 's-theme')) +
-    setRow('音效', sw(CFG.sound, 's-sound')) +
+    setRow('主题', sel(THEMES, CFG.theme, 's-theme'), '浅色默认珊瑚宫；深色可选芙宁娜/奥黛塔；原有浅色·深色·护眼都保留') +
     setRow('每次刷新题量', sel([[10, '10'], [20, '20'], [30, '30'], [50, '50']], CFG.size, 's-size'), '一次练习抽多少题') +
+    '</div>' +
+    '<h2>做题行为</h2>' +
+    '<div class="card">' +
+    setRow('音效', sw(CFG.sound, 's-sound')) +
     setRow('做完即展示答案', sw(CFG.revealNow, 's-reveal'), '关闭时作答后需手动点「揭示答案」') +
     setRow('固定显示题号栏', sw(CFG.pinList, 's-pin'), '窄屏下题号栏会变成抽屉') +
     '</div>' +
@@ -888,14 +906,15 @@ async function renderSettings() {
     '<h2>前端热更' + I('不重装 APK：从电脑拉 4 个静态文件到本机热更目录，刷新即生效；出问题可一键回退内置版') + '</h2>' +
     '<div class="card">' +
     '<div class="set-row"><div class="label">当前前端</div><div class="ctl" id="h-ver">读取中…</div></div>' +
-    '<label class="field"><span>电脑地址（跑着 kaogong 的那台，同局域网）</span>' +
-      '<input id="h-base" value="' + esc(CFG.pcBase || '') + '" placeholder="http://192.168.41.158:8300"></label>' +
+    '<label class="field"><span>电脑地址（跑着 kaogong 的那台，同局域网；留空用默认）</span>' +
+      '<input id="h-base" value="' + esc(CFG.pcBase || '') + '" placeholder="留空＝用默认地址"></label>' +
     '<div class="row"><button class="sm" id="h-pull">从电脑拉最新前端</button>' +
+    '<button class="sm ghost" id="h-save">保存地址</button>' +
     '<button class="sm ghost" id="h-reset">回退到内置版本</button></div>' +
-    '<div id="h-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div></div>' +
+    '<div id="h-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)">' +
+      '地址同时用于：前端热更 · 进度拉取 · <b>题目图片回源</b>（图片走本机缓存，看过一次即离线可看）</div></div>' +
     '<h2>从电脑同步进度' + I('同一局域网直连，不用 GitHub：拉到后按对端设备存起来，仍走「合并」逐题取舍') + '</h2>' +
-    '<div class="card"><div class="row">' +
-      '<input id="p-base" value="' + esc(CFG.pcBase || '') + '" placeholder="http://192.168.41.158:8300" style="flex:1;min-width:170px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)">' +
+    '<div class="card"><div class="row"><span class="meta" style="flex:1">使用上面「前端热更」里设置的电脑地址</span>' +
       '<button class="sm" id="p-pull">拉电脑进度</button></div>' +
     '<div id="p-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div></div>' +
     '<h2>进度同步（GitHub）' + I('只上传本机自己那一份、只写 progress/dev-<本机id>.json；不碰别人的文件，所以不会冲突') + '</h2>' +
@@ -934,9 +953,24 @@ async function renderSettings() {
     if (el) el.textContent = (h.ver || '?') + (h.hot ? ' · 热更（已覆盖）' : ' · 内置');
   }).catch(() => {});
 
+  // 地址留空 = 用默认（服务端内置默认 192.168.41.158:8300），不再强制用户先填
+  const pcBaseVal = () => (($('#h-base') || {}).value || '').trim();
+  api('/api/pc/info').then(pc => {
+    const el = $('#h-base');
+    if (el) el.placeholder = '留空＝' + (pc.base || pc.default || '');
+  }).catch(() => {});
+
+  $('#h-save').onclick = async () => {
+    const base = pcBaseVal();
+    try {
+      const r = await post('/api/pc/base', { base: base });
+      CFG.pcBase = base; saveCfg();
+      $('#h-out').textContent = '已保存：' + r.base + (r.custom ? '' : '（默认）');
+    } catch (e) { $('#h-out').textContent = '保存失败：' + e.message; }
+  };
+
   $('#h-pull').onclick = async () => {
-    const base = $('#h-base').value.trim();
-    if (!base) return toast('先填电脑地址');
+    const base = pcBaseVal();
     CFG.pcBase = base; saveCfg();
     $('#h-out').textContent = '拉取中…';
     try {
@@ -954,8 +988,7 @@ async function renderSettings() {
     } catch (e) { $('#h-out').textContent = '失败：' + e.message; }
   };
   $('#p-pull').onclick = async () => {
-    const base = $('#p-base').value.trim();
-    if (!base) return toast('先填电脑地址');
+    const base = pcBaseVal();
     CFG.pcBase = base; saveCfg();
     $('#p-out').textContent = '拉取中…';
     try {

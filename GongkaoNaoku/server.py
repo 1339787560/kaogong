@@ -26,7 +26,12 @@ DB_PATH = os.path.join(DATA_DIR, "kaogong.db")          # 题库（只读，ATTA
 USERS_DB_PATH = os.path.join(DATA_DIR, "users.db")      # 用户库（主连接：账号/学习记录，首次启动自动生成）
 # 图片优先读数据目录内的自包含副本（WebP），没有再回退到原题库
 _LOCAL_IMG = os.path.join(DATA_DIR, "90-图片")
-IMG_ROOT = _LOCAL_IMG if os.path.isdir(_LOCAL_IMG) else os.path.join(VAULT_ROOT, "90-图片")
+_VAULT_IMG = os.path.join(VAULT_ROOT, "90-图片")
+# 三级降级：数据目录里的自包含副本 → 题库原目录（PC）→ 数据目录（可写，用来缓存从电脑回源的图）。
+# 原来的写法只有两级：安卓上数据目录没图时会指到 APK 内不存在的 VAULT_ROOT，
+# os.makedirs 直接失败 → 回源永远 return False → 每张图都 404（「大量图片打不开」真因）。
+IMG_ROOT = (_LOCAL_IMG if os.path.isdir(_LOCAL_IMG)
+            else (_VAULT_IMG if os.path.isdir(_VAULT_IMG) else _LOCAL_IMG))
 STATIC = os.environ.get("KG_STATIC") or os.path.join(HERE, "static")
 
 # 热更新：KG_HOT 指向设备上的可写目录（Android = getExternalFilesDir()/hot，adb 可写）。
@@ -49,6 +54,23 @@ BIND_HOST = os.environ.get("KG_BIND") or "0.0.0.0"
 # 单用户模式（平板）：跳过登录，所有请求都落到 u1；图片缺失时回源到这台电脑
 SINGLE_USER = os.environ.get("KG_SINGLE_USER") == "1"
 REMOTE_BASE = (os.environ.get("KG_REMOTE_BASE") or "").rstrip("/")
+
+# 「电脑地址」的唯一默认值：平板没填也能直接用（前端热更 / 进度拉取 / 图片回源三处共用）。
+DEFAULT_PC_BASE = (os.environ.get("KG_PC_BASE") or "http://192.168.41.158:8300").rstrip("/")
+
+
+def pc_base():
+    """电脑地址：手动设置 > 启动参数 > 内置默认。
+
+    平板一次填、三处生效，避免「热更能拉、图片打不开」这种分裂状态。
+    """
+    try:
+        row = db().execute("SELECT value FROM settings WHERE key='pc_base'").fetchone()
+        if row and row[0]:
+            return str(row[0]).rstrip("/")
+    except Exception:
+        pass
+    return (REMOTE_BASE or DEFAULT_PC_BASE).rstrip("/")
 mimetypes.add_type("image/webp", ".webp")
 
 _Q_TOTAL = None               # 题库总题数缓存
@@ -995,7 +1017,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _fetch_remote_image(self, rel, fp):
         """本机没有这张图 → 从 KG_REMOTE_BASE 拉一份并落盘（平板按需缓存）。"""
-        url = REMOTE_BASE + "/90-图片/" + urllib.parse.quote(rel)
+        # 整条路径都要 quote：前缀里的「图片」是中文，不编码的话 urllib 会抛
+        # UnicodeEncodeError（Python 不像浏览器会自动转义），被下面 except 吞成 404。
+        # 这就是「平板上一张图都打不开」的真因 —— PC 上图片在本地，这条路径从不执行。
+        url = pc_base() + urllib.parse.quote("/90-图片/" + rel)
         try:
             os.makedirs(os.path.dirname(fp) or IMG_ROOT, exist_ok=True)
             with urllib.request.urlopen(url, timeout=15) as r:
@@ -1007,7 +1032,8 @@ class Handler(BaseHTTPRequestHandler):
             with open(fp, "wb") as f:
                 f.write(data)
             return True
-        except Exception:
+        except Exception as e:
+            print("[WARN] 图片回源失败 %s: %r" % (url, e), flush=True)
             return False
 
     def do_GET(self):
@@ -1058,8 +1084,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, {"error": "forbidden"})
             if not os.path.exists(fp):
                 # 平板模式：本机还没缓存过这张图 → 从电脑回源并落盘，下次离线也能看
-                if not (REMOTE_BASE and self._fetch_remote_image(rel, fp)):
-                    fp = os.path.join(IMG_ROOT, "__missing__.webp")  # 仍是"图片暂缺"占位
+                self._fetch_remote_image(rel, fp)
+            if not os.path.exists(fp):
+                # 仍拿不到 → 「图片暂缺」占位。**绝不能长缓存**：否则浏览器把占位图
+                # 记 30 天，之后配好电脑地址也不会重取，表现就是「大量图片打不开」。
+                return self._file(os.path.join(IMG_ROOT, "__missing__.webp"),
+                                  cache=False, max_age=0)
             return self._file(fp, cache=True, max_age=2592000)  # 图片内容不变，长缓存省回源
         if path.startswith("/api/"):
             borrow()   # 本请求独占一条连接（多线程不再共用，杜绝 database is locked）
@@ -1132,6 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
             # v2：题目导入（文件 / 图片 → 切题 → 入库）
             "/api/import/save": self.api_import_save,
             # v2：前端热更新 / 从电脑拉进度
+            "/api/pc/base": self.api_pc_base,
             "/api/hot/pull": self.api_hot_pull,
             "/api/hot/reset": self.api_hot_reset,
             "/api/progress/pull_pc": self.api_progress_pull_pc,
@@ -1223,7 +1254,7 @@ class Handler(BaseHTTPRequestHandler):
         # v2：多设备进度（快照/差异/合并/垃圾箱）+ 自定义模式
         if path.startswith("/api/progress/") or path.startswith("/api/device/") \
                 or path.startswith("/api/import/") \
-                or path.startswith("/api/hot/") \
+                or path.startswith("/api/hot/") or path.startswith("/api/pc/") \
                 or path.startswith("/api/github/") \
                 or path == "/api/trash" or path == "/api/modes":
             return self.api_v2_get(path, g)
@@ -1755,6 +1786,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, github_sync.list_remote(github_sync.get_config(db()), d["id"]))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        if path == "/api/pc/info":
+            return self._send(200, {"base": pc_base(), "default": DEFAULT_PC_BASE})
         if path == "/api/hot/info":
             return self._send(200, {
                 "hot": bool(HOT_STATIC and os.path.isdir(HOT_STATIC)),
@@ -1871,12 +1904,24 @@ class Handler(BaseHTTPRequestHandler):
 
 
     # ---------- v2：前端热更新 / 从电脑拉进度 ----------
+    def api_pc_base(self, p):
+        """设置「电脑地址」：平板填一次，前端热更 / 进度拉取 / 图片回源都用它。"""
+        base = (p.get("base") or "").strip().rstrip("/")
+        if base and not base.startswith("http"):
+            return self._send(400, {"error": "必须以 http:// 开头"})
+        conn = db()
+        with conn:
+            conn.execute("INSERT INTO settings(key,value) VALUES('pc_base',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (base,))
+        return self._send(200, {"ok": True, "base": pc_base(), "default": DEFAULT_PC_BASE,
+                                "custom": bool(base)})
+
     def api_hot_pull(self, p):
         """从电脑拉最新前端到热更目录：只搬 4 个静态文件，不碰 APK、不重装。
 
         base 形如 http://192.168.41.158:8300（PC 上同一个 server 的地址）。
         """
-        base = (p.get("base") or "").strip().rstrip("/")
+        base = (p.get("base") or "").strip().rstrip("/") or pc_base()
         if not base.startswith("http"):
             return self._send(400, {"error": "base 必须形如 http://192.168.1.10:8300"})
         if not HOT_STATIC:
@@ -1914,7 +1959,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_progress_pull_pc(self, p):
         """从电脑（局域网）拉一份进度快照，存为对端缓存 —— 之后照常手动合并。"""
-        base = (p.get("base") or "").strip().rstrip("/")
+        base = (p.get("base") or "").strip().rstrip("/") or pc_base()
         if not base.startswith("http"):
             return self._send(400, {"error": "base 必须形如 http://192.168.1.10:8300"})
         try:

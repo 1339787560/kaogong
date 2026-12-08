@@ -2,32 +2,97 @@
    约定：所有可调外观走 CSS 变量（--fs 由设置页字号控制）；
         后续换肤只需改 :root 与 [data-theme] 两段。 */
 
-:root {
+/* ── 主题 ────────────────────────────────────────────────────────────────
+   设计语言参考 infoServer（中国古典体系）：宣纸底纹、牌匾式标题、楷体字。
+   浅色主推「珊瑚宫」（心海：青白 + 珊瑚粉），深色两套「芙宁娜」「奥黛塔」；
+   原有 浅色 / 深色 / 护眼 三套全部保留，随时可切回。 */
+
+/* 珊瑚宫（浅，默认） */
+:root,
+[data-theme="kokomi"] {
   --fs: 16px;
+  --bg: #f1f7f8; --panel: #ffffff; --panel2: #e6f1f3;
+  --text: #22333b; --muted: #6b8a93; --line: #d8e6e9;
+  --accent: #4f8fa6; --accent-soft: #e3f1f5;
+  --accent-2: #d98c8c;
+  --ok: #3e8e7e; --warn: #c98a3e; --err: #c4615e;
+  --shadow: 0 1px 3px rgba(34, 51, 59, .07); --r: 12px;
+  --grain: rgba(79, 143, 166, .045);
+}
+/* 芙宁娜（深） */
+[data-theme="furina"] {
+  --bg: #0f1526; --panel: #18203a; --panel2: #202a48;
+  --text: #e8ecf7; --muted: #9aa6c4; --line: #2b3654;
+  --accent: #7fd3e8; --accent-soft: #1b3049;
+  --accent-2: #e4c77b;
+  --ok: #6fd3b0; --warn: #e8c06a; --err: #f08a8a;
+  --shadow: 0 1px 3px rgba(0, 0, 0, .45); --r: 12px;
+  --grain: rgba(127, 211, 232, .05);
+}
+/* 奥黛塔（深·天鹅湖） */
+[data-theme="odette"] {
+  --bg: #0d1220; --panel: #151b2c; --panel2: #1d2439;
+  --text: #eaedf3; --muted: #98a2b8; --line: #2a3348;
+  --accent: #c9d6e8; --accent-soft: #1e2638;
+  --accent-2: #b9c7da;
+  --ok: #8fd3b8; --warn: #d8c48a; --err: #e39a9a;
+  --shadow: 0 1px 3px rgba(0, 0, 0, .5); --r: 12px;
+  --grain: rgba(201, 214, 232, .04);
+}
+/* 原有三套（保留） */
+[data-theme="light"] {
   --bg: #f5f6f8; --panel: #ffffff; --panel2: #eef1f5;
   --text: #1d2129; --muted: #6b7280; --line: #e3e6ea;
-  --accent: #2563eb; --accent-soft: #e8efff;
+  --accent: #2563eb; --accent-soft: #e8efff; --accent-2: #2563eb;
   --ok: #16a34a; --warn: #d97706; --err: #dc2626;
   --shadow: 0 1px 3px rgba(16, 24, 40, .08); --r: 10px;
+  --grain: rgba(37, 99, 235, .02);
 }
 [data-theme="dark"] {
   --bg: #14161a; --panel: #1c1f24; --panel2: #23272e;
   --text: #e6e8eb; --muted: #9aa3ae; --line: #2e333b;
-  --accent: #5b8cff; --accent-soft: #1e2b47;
+  --accent: #5b8cff; --accent-soft: #1e2b47; --accent-2: #fbbf24;
   --ok: #34d399; --warn: #fbbf24; --err: #f87171;
-  --shadow: 0 1px 3px rgba(0, 0, 0, .4);
+  --shadow: 0 1px 3px rgba(0, 0, 0, .4); --r: 10px;
+  --grain: rgba(91, 140, 255, .03);
 }
 [data-theme="sepia"] {
   --bg: #f3ecdd; --panel: #fbf6ea; --panel2: #efe6d3;
   --text: #3a3327; --muted: #7c7159; --line: #e0d6c0;
-  --accent: #a9661a; --accent-soft: #f0e2c8;
-  --shadow: 0 1px 3px rgba(90, 70, 30, .12);
+  --accent: #a9661a; --accent-soft: #f0e2c8; --accent-2: #c39a5b;
+  --ok: #4a7c59; --warn: #b8860b; --err: #b32a26;
+  --shadow: 0 1px 3px rgba(90, 70, 30, .12); --r: 10px;
+  --grain: rgba(195, 154, 91, .06);
+}
+
+/* 正文用楷/宋（infoServer 同源），控件仍用无衬线 —— 小字号衬线在按钮里发糊 */
+:root {
+  --serif: 'Kaiti SC', 'STKaiti', 'KaiTi', 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', serif;
+  --ui: -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+}
+body { font-family: var(--ui); }
+h1, h2, h3, .stem, .body, .opt, .verdict { font-family: var(--serif); }
+/* 牌匾式标题：左侧一道竖色条 + 底部细线（对应 infoServer 的 header 底边） */
+h2 {
+  letter-spacing: .06em; padding-left: 10px; position: relative;
+  border-bottom: 1px solid var(--line); padding-bottom: 6px;
+}
+h2::before {
+  content: ''; position: absolute; left: 0; top: .18em; bottom: .55em;
+  width: 3px; border-radius: 2px; background: var(--accent);
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
   margin: 0; padding: 0; height: 100%;
-  background: var(--bg); color: var(--text); font-size: var(--fs);
+  color: var(--text); font-size: var(--fs);
+  /* 宣纸纹：两道 3px 网格叠加，透明度极低（--grain），只做质感不抢内容 */
+  background-color: var(--bg);
+  background-image:
+    repeating-linear-gradient(0deg, transparent, transparent 3px,
+      var(--grain, transparent) 3px, var(--grain, transparent) 4px),
+    repeating-linear-gradient(90deg, transparent, transparent 3px,
+      var(--grain, transparent) 3px, var(--grain, transparent) 4px);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
                "Microsoft YaHei", "Helvetica Neue", sans-serif;
   line-height: 1.6;
@@ -48,8 +113,15 @@ h2:first-child { margin-top: 4px; }
 #tabbar a {
   flex: 1; display: flex; align-items: center; justify-content: center;
   color: var(--muted); text-decoration: none; font-size: .92em;
+  position: relative;
 }
 #tabbar a.on { color: var(--accent); font-weight: 600; }
+/* 选中态加一圈边框，覆盖该 tab 自己的容器范围（不侵占相邻 tab） */
+#tabbar a.on::after {
+  content: ''; position: absolute; inset: 6px 12px;
+  border: 1.5px solid var(--accent); border-radius: 10px;
+  pointer-events: none;
+}
 body.in-practice #tabbar { display: none; }
 
 .card {
@@ -117,9 +189,15 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 .plist-head button { padding: 3px 7px; font-size: .95em; line-height: 1.2; }
 .pgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; padding: 6px; }
 .pnum {
+  position: relative;           /* 角标以它为定位基准 */
   border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
   padding: 7px 0; text-align: center; font-size: .8em; cursor: pointer; color: var(--muted);
   line-height: 1.25;
+}
+/* 对勾/叉号挂在右下角、脱离行内排版 —— 不再把按钮撑成两行（原来用 <br>） */
+.pnum .mk {
+  position: absolute; right: 3px; bottom: 1px;
+  font-size: .72em; line-height: 1; font-style: normal; font-weight: 700;
 }
 .pnum[data-st="answered"] { background: #fff7e6; border-color: var(--warn); color: var(--warn); }
 .pnum[data-st="right"] { background: #e9f9ef; border-color: var(--ok); color: var(--ok); }
@@ -192,7 +270,11 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 /* 进度页 */
 .stat-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; }
-.stat .v { font-size: 1.32em; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stat .v {
+  font-size: 1.24em; font-weight: 700; font-variant-numeric: tabular-nums;
+  white-space: nowrap;          /* 「4分49秒」必须一行，禁止折行撑高卡片 */
+  letter-spacing: normal;       /* 楷体的字距会让长文本更容易溢出 */
+}
 .stat .n { font-size: .8em; color: var(--muted); }
 
 .heat { display: flex; gap: 3px; overflow-x: auto; padding-bottom: 4px; }
