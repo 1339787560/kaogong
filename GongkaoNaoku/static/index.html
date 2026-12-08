@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>考公题库</title>
-<meta name="kg-app-ver" content="20261208n">
+<meta name="kg-app-ver" content="20261208p">
 <meta name="theme-color" content="#f5f6f8">
 <script>
 /* 首屏就套上主题与字号，避免闪白 */
@@ -16,7 +16,7 @@
   } catch (e) { document.documentElement.setAttribute('data-theme', 'light'); }
 })();
 </script>
-<link rel="stylesheet" href="/static/style.css?v=20261208n">
+<link rel="stylesheet" href="/static/style.css?v=20261208p">
 </head>
 <body>
 <main id="app"><div class="loading">加载中…</div></main>
@@ -27,7 +27,7 @@
   <a href="#/settings" data-tab="settings">设置</a>
 </nav>
 
-<script src="/static/app.js?v=20261208n"></script>
+<script src="/static/app.js?v=20261208p"></script>
 <script>
 /* 兜底自救：8 秒后主区域仍空（旧缓存 / 脚本异常）→ 一键拉最新版 */
 setTimeout(function () {
@@ -39,7 +39,7 @@ setTimeout(function () {
       + '<button id="kg-rescue" style="margin-top:14px;padding:10px 22px;border-radius:8px;cursor:pointer">强制加载最新版本</button>'
       + '</div>';
     document.getElementById('kg-rescue').onclick = function () {
-      location.replace('/index.html?v=20261208n&t=' + Date.now());
+      location.replace('/index.html?v=20261208p&t=' + Date.now());
     };
   } catch (e) { }
 }, 8000);

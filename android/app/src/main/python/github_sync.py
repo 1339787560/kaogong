@@ -136,36 +136,39 @@ def _gh_hint(msg):
 
 
 def whoami(cfg):
-    """探活 + 校验权限。返回 {ok, login, repo_ok, can_write, error}。"""
-    st, body = _request(cfg, "GET", "/user")
-    msg = _gh_msg(body)
+    """探活 + 校验权限。返回 {ok, login, repo_ok, can_write, error}。
+
+    **现在只做拉取**，所以唯一的硬判据是「能不能读这个仓」：
+    - 没配 token（公开仓）→ 不查 /user（它必然 401），只查仓库可读性
+    - 配了 token → 顺便取出 login，token 无效（401）直接判失败
+    - token 有效但 /user 403（fine-grained PAT 缺 User 权限）→ 仍按仓库判
+    """
     repo = (cfg.get("repo") or "").strip()
-    if st != 200:
-        # 只有 403 才兜底：fine-grained PAT 没有 User 权限时 /user 就是 403
-        # （"Resource not accessible by personal access token"），这不代表 token 无效。
-        # 401 表示凭证本身无效 —— 此时**绝不能**因为「仓库能读」就判 OK：
-        # 公共仓库不带 token 也能读，仓库可读并不能证明 token 可用（上传会失败）。
-        if repo and st == 403:
-            st2, b2 = _request(cfg, "GET", "/repos/" + repo)
-            if st2 == 200:
-                return {"ok": True, "login": "", "repo": repo, "repo_ok": True,
-                        "can_write": bool((b2 or {}).get("permissions", {}).get("push")),
-                        "note": "已通过仓库校验（/user 不可用：%s）" % (msg or "HTTP %s" % st)}
-            return {"ok": False, "status": st2, "repo": repo, "repo_ok": False,
-                    "error": "仓库不可访问（HTTP %s）：%s%s"
-                             % (st2, _gh_msg(b2) or repo, _gh_hint(_gh_msg(b2)))}
-        return {"ok": False, "status": st,
-                "error": "GitHub 拒绝（HTTP %s）：%s%s" % (st, msg or "无说明", _gh_hint(msg))}
-    login = (body or {}).get("login", "")
-    out = {"ok": True, "login": login, "repo": repo, "status": 200}
-    if repo:
-        st2, b2 = _request(cfg, "GET", "/repos/" + repo)
-        out["repo_ok"] = st2 == 200
-        out["can_write"] = bool((b2 or {}).get("permissions", {}).get("push"))
-        if st2 != 200:
-            out["ok"] = False
-            out["error"] = "仓库不可访问（HTTP %s）：%s" % (st2, repo)
-    return out
+    tok = (cfg.get("token") or "").strip()
+    login = ""
+    if tok:
+        st, body = _request(cfg, "GET", "/user")
+        if st == 200:
+            login = (body or {}).get("login", "") or ""
+        elif st == 401:
+            msg = _gh_msg(body)
+            return {"ok": False, "status": 401, "repo": repo,
+                    "error": "token 无效（HTTP 401）：%s%s" % (msg or "Bad credentials", _gh_hint(msg))}
+        # 403 等：可能只是缺 User 权限，继续用仓库判据
+    if not repo:
+        return {"ok": False, "error": "还没填仓库（owner/name）"}
+    st2, b2 = _request(cfg, "GET", "/repos/" + repo)
+    if st2 == 200:
+        perms = (b2 or {}).get("permissions") or {}
+        return {"ok": True, "login": login, "repo": repo, "repo_ok": True,
+                "can_write": bool(perms.get("push")),
+                "note": "" if tok else "只读模式：公开仓无需 token"}
+    if st2 == 404:
+        return {"ok": False, "status": 404, "repo": repo, "repo_ok": False,
+                "error": "仓库不存在或为私有：%s —— 私有仓请在下面填只读 token" % repo}
+    msg = _gh_msg(b2)
+    return {"ok": False, "status": st2, "repo": repo, "repo_ok": False,
+            "error": "仓库访问被拒（HTTP %s）：%s%s" % (st2, msg or "无说明", _gh_hint(msg))}
 
 
 def list_remote(cfg, exclude_device_id=None):

@@ -986,17 +986,16 @@ async function renderSettings() {
     '<div class="card"><div class="row"><span class="meta" style="flex:1">使用上面「前端热更」里设置的电脑地址</span>' +
       '<button class="sm" id="p-pull">拉电脑进度</button></div>' +
     '<div id="p-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div></div>' +
-    '<h2>进度同步（GitHub）' + I('只上传本机自己那一份、只写 progress/dev-<本机id>.json；不碰别人的文件，所以不会冲突') + '</h2>' +
+    '<h2>从 GitHub 拉取进度' + I('只读：把仓里 progress/dev-*.json 拉下来，存成对端设备；不会往 GitHub 写任何东西。公开仓不需要 token，私有仓才要（Contents: Read）') + '</h2>' +
     '<div class="card">' +
     '<div class="set-row"><div class="label">本机设备</div><div class="ctl">' +
       esc(dev.name || '本机') + ' · ' + esc(dev.id) + '</div></div>' +
     '<label class="field"><span>仓库（owner/name）</span><input id="g-repo" value="' + esc(gh.repo || '') + '" placeholder="lizhen/kaogong-progress"></label>' +
-    '<label class="field"><span>Token（只需写权限；读取公开仓不需要）</span><input id="g-token" type="password" value="" placeholder="' + (gh.token_set ? '已配置，留空则不改' : '粘贴 PAT') + '"></label>' +
+    '<label class="field"><span>Token（<b>只有私有仓才需要</b>，Contents: Read 即可；公开仓留空）</span><input id="g-token" type="password" value="" placeholder="' + (gh.token_set ? '已配置，留空则不改' : '公开仓可留空') + '"></label>' +
     '<div class="row"><label class="field" style="flex:1"><span>分支</span><input id="g-branch" value="' + esc(gh.branch || 'main') + '"></label>' +
     '<label class="field" style="flex:1"><span>目录</span><input id="g-dir" value="' + esc(gh.dir || 'progress') + '"></label></div>' +
     '<div class="row"><button class="sm" id="g-save">保存配置</button>' +
-    '<button class="sm" id="g-test">测试连通</button>' +
-    '<button class="sm" id="g-push">上传本机进度</button>' +
+    '<button class="sm" id="g-test">测试能否拉取</button>' +
     '<button class="sm" id="g-pull">拉取其他设备</button></div>' +
     '<div id="g-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div>' +
     '</div>' +
@@ -1081,11 +1080,6 @@ async function renderSettings() {
       ? ('连通正常：' + (r.login || r.repo || '') + (r.can_write ? ' · 有写权限' : ' · 无写权限（只能读）') +
          (r.note ? '　' + r.note : ''))
       : ('连通失败：' + (r.error || ''));
-  };
-  $('#g-push').onclick = async () => {
-    $('#g-out').textContent = '上传中…';
-    const r = await post('/api/github/push', {});
-    $('#g-out').textContent = r.ok ? ('已上传 ' + r.path + '（' + r.rows + ' 条进度）') : ('上传失败：' + (r.error || ''));
   };
   $('#g-pull').onclick = async () => {
     $('#g-out').textContent = '拉取中…';

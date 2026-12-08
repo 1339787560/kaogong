@@ -1157,7 +1157,6 @@ class Handler(BaseHTTPRequestHandler):
             # v2：GitHub 进度搬运（一台设备一个文件，写者隔离）
             "/api/github/config": self.api_github_config,
             "/api/github/test": self.api_github_test,
-            "/api/github/push": self.api_github_push,
             "/api/github/pull": self.api_github_pull,
             # v2：题目导入（文件 / 图片 → 切题 → 入库）
             "/api/import/save": self.api_import_save,
@@ -1882,18 +1881,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, github_sync.whoami(github_sync.get_config(db())))
         except Exception as e:
             return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
-
-    def api_github_push(self, p):
-        """上传本机那一份进度（只写 dev-<本机id>.json，绝不碰别人的文件）。"""
-        uid = need_uid(p.get("token"))
-        cfg = github_sync.get_config(db())
-        d = progress_sync.get_device(db(), now(), platform=sys.platform)
-        snap = progress_sync.export_snapshot(db(), uid, d, modes=progress_sync.modes_list(db()), now=now())
-        try:
-            r = github_sync.put_snapshot(cfg, d, snap)
-        except Exception as e:
-            r = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-        return self._send(200, r)
 
     def api_github_pull(self, p):
         """拉别台设备的进度 → 存成对端缓存。不自动合并，合并仍需用户在设置页手动点。"""
