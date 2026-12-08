@@ -25,3 +25,6 @@ android/app/src/main/assets/seed/kaogong.db
 .idea/
 .vscode/
 *.log
+
+# 旧前端（v1）对照副本，功能重写期间保留，不入库
+GongkaoNaoku/static.v1-backup/

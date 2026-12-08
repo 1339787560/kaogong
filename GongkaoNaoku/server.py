@@ -11,6 +11,7 @@ sys.path.insert(0, HERE)
 import sm2
 import migrate_v2
 import migrate_v4
+import progress_sync
 
 # ---------- 多用户（纯本地身份标识，最多 3 个账号） ----------
 DEFAULT_UID = "u1"
@@ -401,6 +402,7 @@ def ensure_tables():
     if not q_one("SELECT value FROM settings WHERE key='daily_goal'"):
         db().execute("INSERT INTO settings(key,value) VALUES('daily_goal','20')")
     db().commit()
+    progress_sync.ensure_schema(db())   # v2：设备身份 / 对端快照 / 进度垃圾箱 / 模式
     # 游客(匿名)账号标记：anon=1 表示免注册账号，退出时一并清除数据
     try:
         db().execute("ALTER TABLE users ADD COLUMN anon INTEGER DEFAULT 0")
@@ -1028,6 +1030,13 @@ class Handler(BaseHTTPRequestHandler):
             "/api/auth/upgrade": self.api_auth_upgrade,
             "/api/auth/password": self.api_auth_password,
             "/api/auth/claim": self.api_auth_claim,
+            # v2：多设备进度 / 自定义模式
+            "/api/device/hello": self.api_device_hello,
+            "/api/progress/import": self.api_progress_import,
+            "/api/progress/merge": self.api_progress_merge,
+            "/api/trash/purge": self.api_trash_purge,
+            "/api/modes/save": self.api_modes_save,
+            "/api/modes/delete": self.api_modes_delete,
         }
         fn = routes.get(path)
         if fn:
@@ -1113,6 +1122,11 @@ class Handler(BaseHTTPRequestHandler):
             unborrow()
 
     def api(self, path, g):
+        # v2：多设备进度（快照/差异/合并/垃圾箱）+ 自定义模式
+        if path.startswith("/api/progress/") or path.startswith("/api/device/") \
+                or path == "/api/trash" or path == "/api/modes":
+            return self.api_v2_get(path, g)
+
         # 平板同步
         if path == "/api/sync/info":
             return self.api_sync_info()
@@ -1550,6 +1564,88 @@ class Handler(BaseHTTPRequestHandler):
             new = self._apply_grade(eqid, grade, uid, timeout, choice)
             db().commit()
         return self._send(200, {"ok": True, "eqid": eqid, **(new or {})})
+
+    # ---------- v2：多设备进度 + 自定义模式 ----------
+    # 每台设备各自持有一份 users.db（本机=唯一真相源）；GitHub 只承载"每台设备自己那份"进度文件，
+    # 所以 git 层永不冲突。合并由用户在设置页手动触发，绝不自动覆盖 —— 详见 progress_sync 模块头注。
+    def api_v2_get(self, path, g):
+        # 设备级接口（device / modes / peers / trash）不需要 token；涉及某账号进度的分支各自解析
+        if path == "/api/device/info":
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            return self._send(200, {"device": d, "peers": progress_sync.list_peers(db()),
+                                    "trash": progress_sync.trash_count(db())})
+        if path == "/api/progress/export":
+            uid = need_uid(g("token"))
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            snap = progress_sync.export_snapshot(db(), uid, d,
+                                                 modes=progress_sync.modes_list(db()), now=now())
+            return self._send(200, {"snapshot": snap, "rows": len(snap["srs"])})
+        if path == "/api/progress/peers":
+            return self._send(200, {"peers": progress_sync.list_peers(db())})
+        if path == "/api/progress/diff":
+            uid = need_uid(g("token"))
+            dev = (g("peer") or "").strip()
+            if not dev:
+                return self._send(400, {"error": "peer required"})
+            return self._send(200, progress_sync.diff(
+                db(), uid, dev, limit=max(1, min(5000, _int(g("limit"), 2000)))))
+        if path == "/api/trash":
+            return self._send(200, {"count": progress_sync.trash_count(db()),
+                                    "rows": progress_sync.trash_list(
+                                        db(), max(1, min(1000, _int(g("limit"), 200))))})
+        if path == "/api/modes":
+            return self._send(200, {"rows": progress_sync.modes_list(db())})
+        return self._send(404, {"error": "no route"})
+
+    def api_device_hello(self, p):
+        """登记/取回本机设备身份（客户端首次启动调一次，之后随 users.db 走）。"""
+        platform = str(p.get("platform") or sys.platform)[:32]
+        name = (p.get("name") or "").strip()[:40] or None
+        d = progress_sync.get_device(db(), now(), name, platform)
+        return self._send(200, {"device": d})
+
+    def api_progress_import(self, p):
+        """导入别台设备的进度快照（只存为对端缓存，不动本机进度）。"""
+        try:
+            r = progress_sync.import_peer(db(), p.get("snapshot"), now())
+        except (ValueError, TypeError) as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(200, dict(ok=True, peers=progress_sync.list_peers(db()), **r))
+
+    def api_progress_merge(self, p):
+        """按用户取舍写回本机。decisions=[{qid,action:'local'|'peer'}]；旧值进垃圾箱。"""
+        uid = need_uid(p.get("token"))
+        dev = str(p.get("peer") or "").strip()
+        if not dev:
+            return self._send(400, {"error": "peer required"})
+        decisions = p.get("decisions")
+        if not isinstance(decisions, list):
+            return self._send(400, {"error": "decisions must be list"})
+        r = progress_sync.merge_apply(db(), uid, dev, decisions[:5000], now())
+        return self._send(200, dict(ok=True, diff=progress_sync.diff(db(), uid, dev)["counts"], **r))
+
+    def api_trash_purge(self, p):
+        """清进度垃圾箱：给 ids 按条清，不给则全清。"""
+        ids = p.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            return self._send(400, {"error": "ids must be list"})
+        n = progress_sync.trash_purge(db(), ids)
+        return self._send(200, {"ok": True, "purged": n,
+                                "count": progress_sync.trash_count(db())})
+
+    def api_modes_save(self, p):
+        try:
+            row = progress_sync.modes_save(db(), p.get("name"), p.get("filters") or {}, now())
+        except (ValueError, TypeError) as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(200, {"ok": True, "mode": row, "rows": progress_sync.modes_list(db())})
+
+    def api_modes_delete(self, p):
+        try:
+            n = progress_sync.modes_delete(db(), p.get("id"))
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "id required"})
+        return self._send(200, {"ok": True, "deleted": n, "rows": progress_sync.modes_list(db())})
 
     # ---------- 平板同步：题库（整库）+ 学习状态（JSON） ----------
     def api_sync_info(self):
