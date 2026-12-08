@@ -21,12 +21,14 @@ kaogong/
 │   └── static/              前端
 ├── android/                 安卓平板壳（Chaquopy + WebView，内跑同一个 server.py）
 ├── kaogong-tablet-1.0.apk   成品 APK（52MB，内置题库，可直接安装）
-├── images.z01/.z02/.zip     配图分卷（解压出 90-图片/，约 198MB）
+├── images.z01 + images.zip  配图分卷（分 2 卷 zip；解出 90-图片/，实测 87MB）
 ├── LOCAL-CHANGES.md         相对上游的改动清单
 └── LICENSE                  Apache-2.0（随上游）
 ```
 
 ## 桌面版启动
+
+**macOS / Linux**
 
 ```bash
 cd GongkaoNaoku
@@ -34,13 +36,41 @@ cat kaogong.db.part-* > kaogong.db        # 合并题库（只需一次）
 python3 server.py                         # 打开 http://127.0.0.1:8300
 ```
 
-可选：解压配图（不装也能用，图会显示占位）
+**Windows（cmd / PowerShell）**
 
-```bash
-unzip images.zip -d GongkaoNaoku          # 生成 GongkaoNaoku/90-图片/
+```bat
+cd GongkaoNaoku
+python assemble_db.py                     # 合并题库（等价 cat 分卷，可重复执行）
+python server.py                          # 打开 http://127.0.0.1:8300
 ```
 
+⚠ `server.py` **不接受 `--port` 参数**，端口只认环境变量：
+
+| 环境变量 | 作用 |
+|---|---|
+| `PORT` / `KAOGONG_PORT` | 监听端口，缺省 `8300` |
+| `KG_BIND` | 绑定地址，缺省 `0.0.0.0` |
+| `KG_DATA_DIR` | 数据目录（`kaogong.db` / `users.db`），缺省脚本同级 |
+| `KG_STATIC` | 前端静态目录，缺省 `static/` |
+| `KG_SINGLE_USER=1` | 单用户免登录，请求全落 `u1`（平板用） |
+| `KG_REMOTE_BASE` | 缺图时回源的电脑地址（平板用） |
+
 首次进入可选「游客模式」免注册，或注册账号。账号与学习进度存在 `users.db`（不入库）。
+
+## 配图（可选，不装则显示占位）
+
+`images.z01` + `images.zip` 是**分 2 卷的 zip**（`zip -s 90m` 规则：中间卷 `.z01`、**最后一卷仍是 `.zip`**，没有 `.z02`）：
+
+```bash
+unzip images.zip -d GongkaoNaoku        # macOS / Linux（unzip 会自动续读 .z01）
+# Windows：用 7-Zip / WinRAR 打开 images.zip，解压到 GongkaoNaoku/
+```
+
+- 解出后**必须重启 `server.py`**：`IMG_ROOT` 在模块导入时按目录存在与否定死，不重启则题图一直回占位图。
+- 实测 **39,692 张 webp / 87.0 MB**（`du -sh` 会因小文件块开销高估到 ~198MB，别拿它当依据）。
+- 分卷是 split zip：没有 7-Zip 时**不能**直接 `zipfile.ZipFile("images.zip").read()`（报 `Bad magic number`），
+  要按顺序扫描 local header 解包，且条目名需 `cp437 -> utf-8` 还原（否则是 `90-鍥剧墖/` 乱码目录）。
+
 
 ## 安卓平板
 
