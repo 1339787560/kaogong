@@ -88,12 +88,9 @@ function toast(msg) {
   toast._t = setTimeout(() => { el.hidden = true; }, 1900);
 }
 function tipClose() { if (_tip) { _tip.el.remove(); _tip = null; } }
-document.addEventListener('click', function (e) {
-  const host = e.target.closest && e.target.closest('.info');
-  if (_tip && (!host || _tip.host !== host)) tipClose();
-  if (!host) return;
-  e.preventDefault(); e.stopPropagation();
+function showTip(host) {
   if (_tip && _tip.host === host) return;
+  tipClose();
   const pop = document.createElement('div');
   pop.className = 'tip-pop';
   pop.textContent = host.getAttribute('data-tip') || '';
@@ -102,7 +99,24 @@ document.addEventListener('click', function (e) {
   pop.style.left = Math.max(8, Math.min(r.left - 24, window.innerWidth - pop.offsetWidth - 12)) + 'px';
   pop.style.top = Math.min(r.bottom + 8, window.innerHeight - pop.offsetHeight - 12) + 'px';
   _tip = { el: pop, host: host };
+}
+
+// 点击（触屏）/ 悬停（鼠标）都能出提示
+document.addEventListener('click', function (e) {
+  const host = e.target.closest && e.target.closest('.info');
+  if (!host) { tipClose(); return; }
+  e.preventDefault(); e.stopPropagation();
+  if (_tip && _tip.host === host) { tipClose(); return; }
+  showTip(host);
 }, true);
+document.addEventListener('mouseover', function (e) {
+  const host = e.target.closest && e.target.closest('.info');
+  if (host) showTip(host);
+});
+document.addEventListener('mouseout', function (e) {
+  const host = e.target.closest && e.target.closest('.info');
+  if (host && _tip && _tip.host === host) tipClose();
+});
 
 function closeSheet() { const m = $('#kgsheet'); if (m) m.remove(); }
 function sheet(title, items, onPick) {
@@ -318,7 +332,7 @@ async function startSession(opts) {
     recMode: recMode, timed: !!opts.timed,
     cards: cards, idx: 0,
     ans: {}, full: {}, revealed: {},
-    elapsed: 0, lastTick: Date.now(), qStart: Date.now(),
+    elapsed: 0, curMs: 0, lastTick: Date.now(), qStart: Date.now(),
     limitMs: opts.timed ? cards.length * 90000 : 0,
     query: q.toString(),              // 记住本次抽题条件，用于「做完自动续载」
     collapsed: !CFG.pinList           // 设置里「固定显示题号栏」= 默认不收起
@@ -343,8 +357,11 @@ function renderPractice() {
   app.innerHTML =
     '<div class="practice' + (s.collapsed ? ' collapsed' : '') + '" id="pwrap">' +
       '<aside class="plist" id="plist">' +
-        '<div class="plist-head"><span id="pcnt">' + s.cards.length + ' 题</span>' +
-        '<button class="sm ghost" id="pclose">收起</button></div>' +
+        '<div class="plist-head">' +
+          '<button class="sm ghost" id="pback" title="回到题库索引">返回</button>' +
+          '<span id="pcnt">' + s.cards.length + ' 题</span>' +
+          '<button class="sm ghost" id="pclose" title="收起题号栏">收起</button>' +
+        '</div>' +
         '<div class="pgrid" id="pgrid"></div>' +
       '</aside>' +
       '<section class="pmain" id="pmain"></section>' +
@@ -361,6 +378,7 @@ function renderPractice() {
 
   $('#pclose').onclick = () => setCollapsed(true);
   $('#pfab').onclick = () => setCollapsed(!s.collapsed);
+  $('#pback').onclick = () => { S.sess = null; go('#/'); };   // 与「收起」区分：这个回索引页
   $('#quit').onclick = () => {
     if (!confirm('结束本次练习？已作答的记录都已保存。')) return;
     S.sess = null; go('#/progress');
@@ -388,6 +406,16 @@ function renderQList() {
     renderQList(); renderQ();
   }));
   centerCurrent();
+}
+
+/* 题干里的「空」有两种形态：`______`（下划线串）和 `\xa0\xa0\xa0\xa0\xa0\xa0`（不换行空格）。
+   后者在网页上就是纯空白、看不出是空位 —— 统一渲染成带下划线的占位块。
+   只处理文本片段，不碰 <img>/<br> 等标签，避免破坏 html。 */
+function blanks(html) {
+  return String(html == null ? '' : html).split(/(<[^>]+>)/).map(function (seg) {
+    if (!seg || seg.charAt(0) === '<') return seg;
+    return seg.replace(/(?:\u00a0|\u3000){2,}|_{2,}/g, '<span class="blank"></span>');
+  }).join('');
 }
 
 function letterOnly(c) {
@@ -426,10 +454,13 @@ function renderQ() {
   const letters = letterOnly(c);
 
   const mat = c.material && String(c.material).trim()
-    ? '<div class="material">' + c.material + '</div>' : '';
+    ? '<div class="material">' + blanks(c.material) + '</div>' : '';
 
-  const opts = orderOf(c).map(i => {
+  // 打乱只换「内容顺序」，显示字母永远是 A B C D；判分仍按原始 key
+  const ord = orderOf(c);
+  const opts = ord.map((i, pos) => {
     const o = os[i];
+    const dl = 'ABCDEFGH'.charAt(pos) || String(pos + 1);
     let cls = 'opt';
     if (letters) cls += ' letters';
     const chosen = a && a.choice && a.choice.indexOf(o.key) >= 0;
@@ -440,23 +471,29 @@ function renderQ() {
       else if (chosen) cls += ' wrong';
     }
     return '<div class="' + cls + '" data-k="' + esc(o.key) + '">' +
-      '<span class="k">' + esc(o.key) + '</span>' +
+      '<span class="k">' + dl + '</span>' +
       (letters ? '' : '<span class="t">' + (o.html || esc(o.label)) + '</span>') + '</div>';
   }).join('');
+  const showKey = k => {
+    const pos = ord.findIndex(ix => os[ix].key === k);
+    return pos >= 0 ? ('ABCDEFGH'.charAt(pos) || k) : k;
+  };
 
   let verdict = '';
   if (revealed && a) {
     const cls = a.st === 'right' ? 'ok' : a.st === 'partial' ? 'warn' : 'bad';
     const word = a.st === 'right' ? '✓ 答对' : a.st === 'partial' ? '◐ 部分正确' : '✗ 答错';
+    const right = String((full && full.answer) || '').split('').map(showKey).join('');
+    const mine = String(a.choice || '').split('').map(showKey).join('');
     verdict = '<div class="verdict ' + cls + '">' + word +
-      '　正确答案 ' + esc((full && full.answer) || '') +
-      '，你选了 ' + esc(a.choice || '—') + '　用时 ' + durText(a.ms) + '</div>';
+      '　正确答案 ' + esc(right || '') +
+      '，你选了 ' + esc(mine || '—') + '　用时 ' + durText(a.ms) + '</div>';
   }
 
   let analysis = '';
   if (revealed && full) {
     const blk = (t, v) => v && String(v).trim()
-      ? '<h3>' + t + '</h3><div class="body">' + v + '</div>' : '';
+      ? '<h3>' + t + '</h3><div class="body">' + blanks(v) + '</div>' : '';
     analysis = '<div class="analysis">' +
       blk('解析', full.analysis) + blk('母题 / 方法', full.mother) +
       blk('推理链', full.reasoning) + blk('最快解法', full.fastest) + blk('易错点', full.pitfalls) +
@@ -488,7 +525,7 @@ function renderQ() {
       (c.year ? '<span class="tag">' + esc(c.year) + '</span>' : '') +
       (isMulti ? '<span class="tag">多选</span>' : '') +
     '</div>' + mat +
-    '<div class="stem">' + (c.stem || '') + '</div>' +
+    '<div class="stem">' + blanks(c.stem) + '</div>' +
     '<div class="opts">' + opts + '</div>' + verdict + analysis +
     '<div class="pactions">' + actions + '</div>';
 
@@ -527,7 +564,7 @@ async function gotoNext() {
     const more = await loadMore();
     if (!more) { toast('这一批已经做完了，换个模式继续'); return; }
   }
-  s.idx++; s.qStart = Date.now();
+  s.idx++; s.qStart = Date.now(); s.curMs = 0;
   renderQList(); renderQ();
 }
 
@@ -549,7 +586,7 @@ async function submitChoice(choice) {
   if (!choice) return;
   const s0 = s.ans[qid] || {};
   s.ans[qid] = { choice: choice, st: s0.st || '', ms: s0.ms || 0, grade: s0.grade || 0 };
-  const ms = Math.max(0, Date.now() - (s.qStart || Date.now()));
+  const ms = Math.max(0, s.curMs || 0);
 
   try {
     const r = await api('/api/question?id=' + c.id);       // reveal 版：含答案与解析
@@ -627,7 +664,10 @@ function startTimer() {
   if (_tid) clearInterval(_tid);
   _tid = setInterval(() => {
     const now = Date.now();
-    if (document.visibilityState === 'visible') s.elapsed += Math.max(0, now - s.lastTick);
+    if (document.visibilityState === 'visible') {
+      const d = Math.max(0, now - s.lastTick);
+      s.elapsed += d; s.curMs += d;      // 本题 + 总时长同一口径：只在页面可见时累加
+    }
     s.lastTick = now;
     if (s.limitMs) {
       const left = s.limitMs - s.elapsed;
@@ -645,10 +685,9 @@ function updateTimes() {
   const answered = Object.keys(s.ans).length;
   const tTotal = $('#ttotal'), tAvg = $('#tavg'), tCur = $('#tcur');
   if (tTotal) tTotal.textContent = s.limitMs ? mmss(s.limitMs - s.elapsed) : mmss(s.elapsed);
-  if (tAvg) tAvg.textContent = mmss(answered ? Math.round(s.elapsed / answered) : 0);
-  if (tCur && document.visibilityState === 'visible') {
-    tCur.textContent = mmss(Math.max(0, Date.now() - (s.qStart || Date.now())));
-  }
+  // 平均 = 总时长 / 已作答题数（没作答时显示 "—" 而不是 0:00）
+  if (tAvg) tAvg.textContent = answered ? mmss(Math.round(s.elapsed / answered)) : '—';
+  if (tCur) tCur.textContent = mmss(s.curMs || 0);
 }
 
 // ---------------- 进度页 ----------------

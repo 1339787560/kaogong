@@ -111,9 +111,10 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 .plist { grid-area: list; border-right: 1px solid var(--line); background: var(--panel2); overflow-y: auto; }
 .plist-head {
   position: sticky; top: 0; background: var(--panel2); border-bottom: 1px solid var(--line);
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 6px; font-size: .78em; color: var(--muted);
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  padding: 5px 6px; font-size: .76em; color: var(--muted);
 }
+.plist-head button { padding: 3px 7px; font-size: .95em; line-height: 1.2; }
 .pgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; padding: 6px; }
 .pnum {
   border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
@@ -141,6 +142,12 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 .tag { font-size: .78em; color: var(--muted); background: var(--panel2); border-radius: 5px; padding: 2px 7px; }
 .stem { font-size: 1.02em; }
 .stem img, .material img { max-width: 100%; height: auto; }
+/* 题干里的「空」：数据里有 `______` 和 \xa0 串两种形态，统一显示成下划线空位 */
+.blank {
+  display: inline-block; min-width: 3.2em; height: .92em;
+  border-bottom: 1.5px solid currentColor; vertical-align: -0.08em;
+  margin: 0 .12em;
+}
 .material {
   background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r);
   padding: 12px; margin-bottom: 12px; max-height: 42vh; overflow-y: auto;
@@ -257,12 +264,14 @@ table.list th { color: var(--muted); font-weight: 500; font-size: .86em; }
   }
   .plist.open { transform: none; }
   .pmain { padding: 12px 12px 90px; }
-  .plist-fab {
-    position: fixed; left: 10px; bottom: 14px; z-index: 36;
-    width: 42px; height: 42px; border-radius: 50%; padding: 0;
-    background: var(--accent); border-color: var(--accent); color: #fff; font-size: 1em;
-  }
+  /* .plist-fab 的基础样式见上方 .practice.collapsed 段（左上角浮动） */
 }
-.plist-fab { display: none; }
+/* 收起题号栏后，左上角浮出的「展开」按钮（2026-12-08：原来钉在左下角且桌面根本没样式） */
+.plist-fab {
+  position: fixed; left: 8px; top: 8px; z-index: 36;
+  width: 38px; height: 38px; border-radius: 9px; padding: 0;
+  background: var(--accent); border-color: var(--accent); color: #fff;
+  font-size: 1em; display: none; box-shadow: var(--shadow);
+}
 .practice.collapsed .plist-fab { display: block; }
 @media (max-width: 760px) { .plist-fab { display: block; } }
