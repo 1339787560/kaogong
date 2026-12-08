@@ -32,6 +32,29 @@ _VAULT_IMG = os.path.join(VAULT_ROOT, "90-图片")
 # os.makedirs 直接失败 → 回源永远 return False → 每张图都 404（「大量图片打不开」真因）。
 IMG_ROOT = (_LOCAL_IMG if os.path.isdir(_LOCAL_IMG)
             else (_VAULT_IMG if os.path.isdir(_VAULT_IMG) else _LOCAL_IMG))
+
+# 内置图片包：把 90-图片 打成 zip 放进 APK assets，Android 首启复制到数据目录。
+# 缺图时**先读它** —— 这样离线也能看图，不再依赖「电脑回源」（「下载即用」的关键）。
+IMG_ZIP = os.path.join(DATA_DIR, "images.zip")
+_zip_lock = threading.Lock()
+_zip_obj = [None]
+
+
+def zip_image(rel):
+    """从内置图片包取一张图；没有就返回 None（文件名用 / 分隔，与 URL 一致）。"""
+    if not os.path.isfile(IMG_ZIP):
+        return None
+    try:
+        with _zip_lock:
+            if _zip_obj[0] is None:
+                import zipfile
+                _zip_obj[0] = zipfile.ZipFile(IMG_ZIP)
+            z = _zip_obj[0]
+        return z.read(rel.replace(os.sep, "/"))
+    except KeyError:
+        return None          # 包里没有这张（少见），回落电脑回源
+    except Exception:
+        return None
 STATIC = os.environ.get("KG_STATIC") or os.path.join(HERE, "static")
 
 # 热更新：KG_HOT 指向设备上的可写目录（Android = getExternalFilesDir()/hot，adb 可写）。
@@ -1083,7 +1106,13 @@ class Handler(BaseHTTPRequestHandler):
             if not fp.startswith(IMG_ROOT):
                 return self._send(403, {"error": "forbidden"})
             if not os.path.exists(fp):
-                # 平板模式：本机还没缓存过这张图 → 从电脑回源并落盘，下次离线也能看
+                # ① 内置图片包（离线可用，发布版的主力路径）
+                data = zip_image(rel)
+                if data:
+                    ct = mimetypes.guess_type(rel)[0] or "image/webp"
+                    return self._send(200, data, ct,
+                                      extra={"Cache-Control": "public, max-age=2592000"})
+                # ② 内置包里没有 → 从电脑回源并落盘
                 self._fetch_remote_image(rel, fp)
             if not os.path.exists(fp):
                 # 仍拿不到 → 「图片暂缺」占位。**绝不能长缓存**：否则浏览器把占位图

@@ -170,6 +170,15 @@ class MainActivity : Activity() {
                 say("首次运行：释放内置题库（约 148MB）…")
                 copyAsset("seed/kaogong.db", db)
             }
+            // 内置图片包：解出**一个** zip 文件（不解成 4 万个小文件），
+            // 服务端缺图时直接从 zip 里读，所以离线也能看图 —— 「下载即用」靠它。
+            val iz = File(root, "images.zip")
+            val ver = packageManager.getPackageInfo(packageName, 0).versionCode
+            if (!iz.exists() || iz.length() < 1024 || prefs.getInt("imgZipVer", -1) != ver) {
+                say("释放内置图片包（约 93MB，仅首次与升级时）…")
+                copyAsset("images.zip", iz)
+                prefs.edit().putInt("imgZipVer", ver).apply()
+            }
             say("启动本地服务…")
             startPy()
             ui.post {

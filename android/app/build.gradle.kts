@@ -15,8 +15,8 @@ android {
         // ⚠ 每次改 assets/static（前端）都必须 bump versionCode！
         //   MainActivity.copyStatic() 只在 versionCode 变化时才重新释放前端资源；
         //   只 bump index.html 的 kg-app-ver 而不 bump 这里，装了新 APK 设备里仍是旧前端。
-        versionCode = 11
-        versionName = "0.0.1"
+        versionCode = 12
+        versionName = "0.0.2"
         // Chaquopy 16.1 的 Python 3.12 只提供 arm64-v8a / x86_64，没有 32 位 armeabi-v7a 运行时
         // （mac 侧当年 buildPython 是 3.9，那时 32 位可用）。现代平板都是 arm64，故只打 arm64；
         // 若真要兜 32 位老设备，把 version 改回 "3.11" 并恢复 armeabi-v7a。
