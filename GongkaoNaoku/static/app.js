@@ -319,7 +319,9 @@ async function startSession(opts) {
     cards: cards, idx: 0,
     ans: {}, full: {}, revealed: {},
     elapsed: 0, lastTick: Date.now(), qStart: Date.now(),
-    limitMs: opts.timed ? cards.length * 90000 : 0
+    limitMs: opts.timed ? cards.length * 90000 : 0,
+    query: q.toString(),              // 记住本次抽题条件，用于「做完自动续载」
+    collapsed: !CFG.pinList           // 设置里「固定显示题号栏」= 默认不收起
   };
   closeSheet();
   go('#/practice');
@@ -339,9 +341,9 @@ function renderPractice() {
   if (!s) { go('#/'); return; }
   const app = $('#app');
   app.innerHTML =
-    '<div class="practice">' +
+    '<div class="practice' + (s.collapsed ? ' collapsed' : '') + '" id="pwrap">' +
       '<aside class="plist" id="plist">' +
-        '<div class="plist-head"><span>' + s.cards.length + ' 题</span>' +
+        '<div class="plist-head"><span id="pcnt">' + s.cards.length + ' 题</span>' +
         '<button class="sm ghost" id="pclose">收起</button></div>' +
         '<div class="pgrid" id="pgrid"></div>' +
       '</aside>' +
@@ -357,8 +359,8 @@ function renderPractice() {
       '<button class="plist-fab" id="pfab">☰</button>' +
     '</div>';
 
-  $('#pclose').onclick = () => $('#plist').classList.remove('open');
-  $('#pfab').onclick = () => $('#plist').classList.toggle('open');
+  $('#pclose').onclick = () => setCollapsed(true);
+  $('#pfab').onclick = () => setCollapsed(!s.collapsed);
   $('#quit').onclick = () => {
     if (!confirm('结束本次练习？已作答的记录都已保存。')) return;
     S.sess = null; go('#/progress');
@@ -377,6 +379,7 @@ function renderQList() {
     return '<div class="pnum' + (i === s.idx ? ' cur' : '') + '" data-st="' + st + '" data-i="' + i + '">' +
       (i + 1) + (mark ? '<br>' + mark : '') + '</div>';
   }).join('');
+  const cnt = $('#pcnt'); if (cnt) cnt.textContent = s.cards.length + ' 题';
   $$('.pnum', box).forEach(el => el.addEventListener('click', () => {
     const i = +el.getAttribute('data-i');
     if (i === s.idx) return;
@@ -384,6 +387,7 @@ function renderQList() {
     $('#plist').classList.remove('open');
     renderQList(); renderQ();
   }));
+  centerCurrent();
 }
 
 function letterOnly(c) {
@@ -468,9 +472,11 @@ function renderQ() {
     actions = '<button class="primary" id="reveal">揭示答案</button>' +
       '<button class="ghost" id="nextq">下一题</button>';
   } else {
+    // 最后一题不再只给「完成」：先给「加载下一批」，取不到题时再用「完成」收尾
     actions = s.idx + 1 < s.cards.length
       ? '<button class="primary" id="nextq">下一题</button>'
-      : '<button class="primary" id="finish">完成</button>';
+      : '<button class="primary" id="more">加载下一批</button>' +
+        '<button class="ghost" id="finish">完成</button>';
   }
 
   main.innerHTML =
@@ -509,13 +515,18 @@ function renderQ() {
   if (nb) nb.onclick = gotoNext;
   const fb = $('#finish');
   if (fb) fb.onclick = () => { S.sess = null; go('#/progress'); };
+  const mb = $('#more');
+  if (mb) mb.onclick = gotoNext;          // gotoNext 内部先续载、再前进
 
   updateTimes();
 }
 
-function gotoNext() {
+async function gotoNext() {
   const s = S.sess;
-  if (s.idx + 1 >= s.cards.length) { toast('已经是最后一题'); return; }
+  if (s.idx + 1 >= s.cards.length) {
+    const more = await loadMore();
+    if (!more) { toast('这一批已经做完了，换个模式继续'); return; }
+  }
   s.idx++; s.qStart = Date.now();
   renderQList(); renderQ();
 }
@@ -556,6 +567,56 @@ async function submitChoice(choice) {
     toast('判分失败：' + e.message);
   }
   renderQList(); renderQ();
+  if (allAnswered()) loadMore();          // 这一批做完 → 自动续载下一批
+}
+
+// ---------------- 题号栏：收起 / 居中 / 续载 ----------------
+function setCollapsed(v) {
+  const s = S.sess; if (!s) return;
+  s.collapsed = !!v;
+  const w = $('#pwrap'); if (w) w.classList.toggle('collapsed', s.collapsed);
+  CFG.pinList = !s.collapsed; saveCfg();     // 记住偏好，下次进来沿用
+  if (!s.collapsed) centerCurrent();
+}
+
+/* 切题时把当前题滚到容器中间；顶部/底部自动被 clamp，等价于「最上按最上、最下按最下」 */
+function centerCurrent() {
+  const box = $('#plist'); if (!box) return;
+  const cur = box.querySelector('.pnum.cur'); if (!cur) return;
+  const want = cur.offsetTop - (box.clientHeight / 2 - cur.offsetHeight / 2);
+  const max = Math.max(0, box.scrollHeight - box.clientHeight);
+  box.scrollTop = Math.max(0, Math.min(max, want));
+}
+
+function allAnswered() {
+  const s = S.sess; if (!s || !s.cards.length) return false;
+  return s.cards.every(c => !!s.ans[qidOf(c)]);
+}
+
+/* 续载：用同一套抽题条件再取一批，排除已加载的 qid（服务端 exclude 只对「新题类」生效，
+   其余模式靠客户端去重兜底；全都重复说明这一组已经取完 → 返回 false 让调用方提示） */
+async function loadMore() {
+  const s = S.sess;
+  if (!s || s._loading) return false;
+  s._loading = true;
+  try {
+    const seen = s.cards.map(qidOf);
+    const have = {}; seen.forEach(k => { have[k] = 1; });
+    const q = new URLSearchParams(s.query || '');
+    const nums = seen.filter(x => /^\d+$/.test(x)).slice(-500);
+    if (nums.length) q.set('exclude', nums.join(','));
+    const res = await api('/api/next?' + q.toString());
+    const add = (res.cards || []).filter(c => !have[qidOf(c)]);
+    if (!add.length) return false;
+    s.cards = s.cards.concat(add);
+    const cnt = $('#pcnt'); if (cnt) cnt.textContent = s.cards.length + ' 题';
+    renderQList();
+    toast('又加载了 ' + add.length + ' 题');
+    return true;
+  } catch (e) {
+    toast('续载失败：' + e.message);
+    return false;
+  } finally { s._loading = false; }
 }
 
 // ---------------- 计时（只在页面可见时累计） ----------------

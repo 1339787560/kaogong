@@ -100,10 +100,13 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
 /* 做题页三栏 */
 .practice {
   display: grid; height: 100vh;
-  grid-template-columns: 88px minmax(0, 1fr) 210px;
+  grid-template-columns: 180px minmax(0, 1fr) 210px;
   grid-template-areas: "list main side";
 }
-.practice.no-side { grid-template-columns: 88px minmax(0, 1fr); grid-template-areas: "list main"; }
+/* 收起题号栏：栏位收成 0，主区直接顶到左边 */
+.practice.collapsed { grid-template-columns: minmax(0, 1fr) 210px; grid-template-areas: "main side"; }
+.practice.collapsed .plist { display: none; }
+.practice.no-side { grid-template-columns: 180px minmax(0, 1fr); grid-template-areas: "list main"; }
 
 .plist { grid-area: list; border-right: 1px solid var(--line); background: var(--panel2); overflow-y: auto; }
 .plist-head {
@@ -111,10 +114,11 @@ label.field > span { display: block; font-size: .86em; color: var(--muted); marg
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px; font-size: .78em; color: var(--muted);
 }
-.pgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 6px; }
+.pgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; padding: 6px; }
 .pnum {
-  border-radius: 7px; border: 1px solid var(--line); background: var(--panel);
-  padding: 8px 0; text-align: center; font-size: .86em; cursor: pointer; color: var(--muted);
+  border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
+  padding: 7px 0; text-align: center; font-size: .8em; cursor: pointer; color: var(--muted);
+  line-height: 1.25;
 }
 .pnum[data-st="answered"] { background: #fff7e6; border-color: var(--warn); color: var(--warn); }
 .pnum[data-st="right"] { background: #e9f9ef; border-color: var(--ok); color: var(--ok); }
@@ -235,7 +239,7 @@ table.list th { color: var(--muted); font-weight: 500; font-size: .86em; }
 
 /* 窄屏 / 平板：做题页单列，题号栏改抽屉 */
 @media (max-width: 760px) {
-  .practice, .practice.no-side {
+  .practice, .practice.no-side, .practice.collapsed {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "main";
     grid-template-rows: 1fr;
@@ -248,7 +252,7 @@ table.list th { color: var(--muted); font-weight: 500; font-size: .86em; }
   }
   .timebox .big { font-size: 1.15em; }
   .plist {
-    position: fixed; left: 0; top: 0; bottom: 0; width: 118px; z-index: 35;
+    position: fixed; left: 0; top: 0; bottom: 0; width: 176px; z-index: 35;
     transform: translateX(-100%); transition: transform .18s ease;
   }
   .plist.open { transform: none; }
@@ -259,4 +263,6 @@ table.list th { color: var(--muted); font-weight: 500; font-size: .86em; }
     background: var(--accent); border-color: var(--accent); color: #fff; font-size: 1em;
   }
 }
-@media (min-width: 761px) { .plist-fab { display: none; } }
+.plist-fab { display: none; }
+.practice.collapsed .plist-fab { display: block; }
+@media (max-width: 760px) { .plist-fab { display: block; } }
