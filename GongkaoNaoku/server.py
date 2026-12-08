@@ -28,6 +28,21 @@ USERS_DB_PATH = os.path.join(DATA_DIR, "users.db")      # 用户库（主连接�
 _LOCAL_IMG = os.path.join(DATA_DIR, "90-图片")
 IMG_ROOT = _LOCAL_IMG if os.path.isdir(_LOCAL_IMG) else os.path.join(VAULT_ROOT, "90-图片")
 STATIC = os.environ.get("KG_STATIC") or os.path.join(HERE, "static")
+
+# 热更新：KG_HOT 指向设备上的可写目录（Android = getExternalFilesDir()/hot，adb 可写）。
+# 静态资源按「热更目录优先、内置目录兜底」解析 —— 删掉热更文件即可回退，不用重装 APK。
+HOT_DIR = (os.environ.get("KG_HOT") or "").strip()
+HOT_STATIC = os.path.join(HOT_DIR, "static") if HOT_DIR else ""
+
+
+def static_file(rel):
+    """静态资源解析：热更目录里存在就用它，否则回落 KG_STATIC。"""
+    if HOT_STATIC:
+        hot = os.path.join(HOT_STATIC, rel)
+        if os.path.isfile(hot):
+            return hot
+    return os.path.join(STATIC, rel)
+
 OPS_DIR = os.path.join(HERE, "ops")          # 运营面板静态页（与用户端完全分离）
 PORT = int(os.environ.get("PORT") or os.environ.get("KAOGONG_PORT") or "8300")
 BIND_HOST = os.environ.get("KG_BIND") or "0.0.0.0"
@@ -107,7 +122,7 @@ _APP_VER = {"v": None, "mtime": None}
 
 def app_ver():
     """当前前端版本号：以 index.html 的 kg-app-ver 为唯一来源。"""
-    fp = os.path.join(STATIC, "index.html")
+    fp = static_file("index.html")
     try:
         mt = os.stat(fp).st_mtime
         if _APP_VER["mtime"] == mt and _APP_VER["v"]:
@@ -1002,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k, d="": (qs.get(k) or [d])[0]
 
         if path == "/" or path == "/index.html":
-            return self._file(os.path.join(STATIC, "index.html"), cache=True, revalidate=True)
+            return self._file(static_file("index.html"), cache=True, revalidate=True)
         if path == "/ops" or path == "/ops/":
             # 未配置口令 → 404，连"这里有个后台"都不暴露
             if not ops_enabled():
@@ -1018,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
             # Service Worker 必须从根路径发出，作用域才能覆盖整站；
             # 同时给 Service-Worker-Allowed 兜底，并禁止缓存以便随时更新策略。
             try:
-                with open(os.path.join(STATIC, "sw.js"), "rb") as f:
+                with open(static_file("sw.js"), "rb") as f:
                     data = f.read()
                 # SW 版本号以 index.html 的 kg-app-ver 为唯一来源，避免三处手改漏一处
                 data = data.replace(b"__APP_VER__", app_ver().encode())
@@ -1027,8 +1042,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, data, "application/javascript; charset=utf-8",
                               extra={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
         if path.startswith("/static/"):
-            fp = os.path.normpath(os.path.join(STATIC, path[len("/static/"):]))
-            if not fp.startswith(STATIC):
+            fp = os.path.normpath(static_file(path[len("/static/"):]))
+            if not (fp.startswith(os.path.normpath(STATIC))
+                    or (HOT_STATIC and fp.startswith(os.path.normpath(HOT_STATIC)))):
                 return self._send(403, {"error": "forbidden"})
             # 页面脚本/样式：内容随 ?v= 版本串变化 → 强缓存 30 天，版本升级即换 URL 必回源，
             # 日常访问零协商 RTT（此前 no-cache 每次都多付一个往返）
@@ -1115,6 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/github/pull": self.api_github_pull,
             # v2：题目导入（文件 / 图片 → 切题 → 入库）
             "/api/import/save": self.api_import_save,
+            # v2：前端热更新 / 从电脑拉进度
+            "/api/hot/pull": self.api_hot_pull,
+            "/api/hot/reset": self.api_hot_reset,
+            "/api/progress/pull_pc": self.api_progress_pull_pc,
         }
         fn = routes.get(path)
         if fn:
@@ -1203,6 +1223,7 @@ class Handler(BaseHTTPRequestHandler):
         # v2：多设备进度（快照/差异/合并/垃圾箱）+ 自定义模式
         if path.startswith("/api/progress/") or path.startswith("/api/device/") \
                 or path.startswith("/api/import/") \
+                or path.startswith("/api/hot/") \
                 or path.startswith("/api/github/") \
                 or path == "/api/trash" or path == "/api/modes":
             return self.api_v2_get(path, g)
@@ -1734,6 +1755,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, github_sync.list_remote(github_sync.get_config(db()), d["id"]))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        if path == "/api/hot/info":
+            return self._send(200, {
+                "hot": bool(HOT_STATIC and os.path.isdir(HOT_STATIC)),
+                "dir": HOT_STATIC, "static": STATIC, "ver": app_ver(),
+                "files": sorted(os.listdir(HOT_STATIC)) if (HOT_STATIC and os.path.isdir(HOT_STATIC)) else [],
+            })
+        if path == "/api/progress/export_lan":
+            # 局域网 / 回环免 token 导出（平板「从电脑拉进度」用）；跨网段拒绝
+            if not self._is_private():
+                return self._send(403, {"error": "仅限局域网"})
+            uid = (g("uid") or "").strip() or DEFAULT_UID
+            d = progress_sync.get_device(db(), now(), platform=sys.platform)
+            snap = progress_sync.export_snapshot(db(), uid, d, modes=progress_sync.modes_list(db()), now=now())
+            return self._send(200, {"snapshot": snap, "rows": len(snap["srs"]), "uid": uid})
+
         if path == "/api/import/mine":
             return self.api_import_mine(g)
         if path == "/api/modes":
@@ -1834,6 +1870,68 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, out)
 
 
+    # ---------- v2：前端热更新 / 从电脑拉进度 ----------
+    def api_hot_pull(self, p):
+        """从电脑拉最新前端到热更目录：只搬 4 个静态文件，不碰 APK、不重装。
+
+        base 形如 http://192.168.41.158:8300（PC 上同一个 server 的地址）。
+        """
+        base = (p.get("base") or "").strip().rstrip("/")
+        if not base.startswith("http"):
+            return self._send(400, {"error": "base 必须形如 http://192.168.1.10:8300"})
+        if not HOT_STATIC:
+            return self._send(200, {"ok": False, "error": "本机没有热更目录（KG_HOT 未设置，需新版 APK）"})
+        try:
+            os.makedirs(HOT_STATIC, exist_ok=True)
+        except OSError as e:
+            return self._send(200, {"ok": False, "error": "热更目录不可写：%s" % e})
+        got = {}
+        for rel, url in (("index.html", "/"), ("app.js", "/static/app.js"),
+                         ("style.css", "/static/style.css"), ("sw.js", "/sw.js")):
+            try:
+                with urllib.request.urlopen(base + url, timeout=20) as r:
+                    data = r.read()
+                with open(os.path.join(HOT_STATIC, rel), "wb") as f:
+                    f.write(data)
+                got[rel] = len(data)
+            except Exception as e:
+                return self._send(200, {"ok": False, "files": got,
+                                        "error": "拉 %s 失败：%s" % (rel, e)})
+        return self._send(200, {"ok": True, "files": got, "dir": HOT_STATIC, "ver": app_ver()})
+
+    def api_hot_reset(self, p):
+        """回退到 APK 内置前端：删掉热更目录里的文件即回落。"""
+        if not HOT_STATIC or not os.path.isdir(HOT_STATIC):
+            return self._send(200, {"ok": True, "removed": False})
+        for fn in ("index.html", "app.js", "style.css", "sw.js"):
+            fp = os.path.join(HOT_STATIC, fn)
+            if os.path.isfile(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        return self._send(200, {"ok": True, "removed": True, "ver": app_ver()})
+
+    def api_progress_pull_pc(self, p):
+        """从电脑（局域网）拉一份进度快照，存为对端缓存 —— 之后照常手动合并。"""
+        base = (p.get("base") or "").strip().rstrip("/")
+        if not base.startswith("http"):
+            return self._send(400, {"error": "base 必须形如 http://192.168.1.10:8300"})
+        try:
+            with urllib.request.urlopen(base + "/api/progress/export_lan", timeout=30) as r:
+                j = json.loads(r.read().decode("utf-8") or "{}")
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": "连不上电脑：%s" % e})
+        snap = j.get("snapshot")
+        if not snap:
+            return self._send(200, {"ok": False, "error": "电脑返回里没有 snapshot"})
+        try:
+            info = progress_sync.import_peer(db(), snap, now())
+        except (ValueError, TypeError) as e:
+            return self._send(200, {"ok": False, "error": "快照格式不对：%s" % e})
+        return self._send(200, dict(ok=True, peers=progress_sync.list_peers(db()), **info))
+
+    # ---------- v2：题目导入 ----------
     # ---------- v2：题目导入 ----------
     def api_import_blob(self, path, query):
         """文件 / 图片原始字节 → 抽文本 → 切题草稿（只返回，不写库）。

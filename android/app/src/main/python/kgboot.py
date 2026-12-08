@@ -6,14 +6,42 @@
 """
 import json
 import os
+import sys
 
 _server = None
 
 
-def _load(data_dir, static_dir, remote_base=""):
+def _use_hot_python(py_dir):
+    """让 hot/py 里的 .py 覆盖打进 APK 的 .pyc。
+
+    只往 sys.path 里插是不够的：Chaquopy 的 app.imy 导入器注册在 sys.meta_path
+    上，优先级高于 sys.path，所以必须自己造一个 finder 插到 meta_path 最前。
+    """
+    if py_dir in sys.path:
+        sys.path.remove(py_dir)
+    sys.path.insert(0, py_dir)
+
+    class _HotFinder(object):
+        def find_spec(self, fullname, path=None, target=None):
+            import importlib.machinery
+            return importlib.machinery.PathFinder.find_spec(fullname, [py_dir])
+
+    if not any(type(f).__name__ == "_HotFinder" for f in sys.meta_path):
+        sys.meta_path.insert(0, _HotFinder())
+
+
+def _load(data_dir, static_dir, remote_base="", hot_dir=""):
     global _server
     os.environ["KG_DATA_DIR"] = data_dir
     os.environ["KG_STATIC"] = static_dir
+    # 热更新目录（Android: getExternalFilesDir()/hot，adb 与 App 都能写）
+    #   hot/static/ → 前端（server 侧「热更优先、内置兜底」）
+    #   hot/py/     → Python 后端（插 sys.path 最前，覆盖打进 APK 的旧代码）
+    os.environ["KG_HOT"] = hot_dir or ""
+    if hot_dir:
+        py_dir = os.path.join(hot_dir, "py")
+        if os.path.isdir(py_dir):
+            _use_hot_python(py_dir)
     os.environ["KG_BIND"] = "127.0.0.1"
     os.environ["KG_SINGLE_USER"] = "1"
     os.environ["KG_REMOTE_BASE"] = (remote_base or "").rstrip("/")
@@ -22,9 +50,9 @@ def _load(data_dir, static_dir, remote_base=""):
     return server
 
 
-def start(data_dir, static_dir, remote_base="", port=8300):
+def start(data_dir, static_dir, remote_base="", port=8300, hot_dir=""):
     """非阻塞起服务，返回实际端口。重复调用返回同一端口。"""
-    s = _server or _load(data_dir, static_dir, remote_base)
+    s = _server or _load(data_dir, static_dir, remote_base, hot_dir)
     s.REMOTE_BASE = (remote_base or "").rstrip("/")
     return s.start_in_thread(int(port), "127.0.0.1")
 

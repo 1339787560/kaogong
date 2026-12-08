@@ -29,6 +29,8 @@ def get_config(conn):
             cfg.update(json.loads(row[0]))
         except ValueError:
             pass
+    if not cfg.get("api_base"):          # 存量空串也当「用官方地址」
+        cfg["api_base"] = DEFAULT_API
     return cfg
 
 
@@ -42,6 +44,10 @@ def save_config(conn, patch):
         cfg["branch"] = "main"
     if not cfg["dir"]:
         cfg["dir"] = "progress"
+    # api_base 清空 = 回官方地址。留空串会让 _opener/_request 各自兜底，行为不直观，
+    # 且容易把测试用的 mock 地址（如 127.0.0.1:50000）残留在配置里 → 报「连接被拒绝」。
+    if not cfg.get("api_base"):
+        cfg["api_base"] = DEFAULT_API
     with conn:
         conn.execute("INSERT INTO settings(key,value) VALUES(?,?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -219,7 +219,8 @@ async function renderIndex() {
   app.innerHTML = '<h2>题库索引' + I('挑一种模式开始刷题；带 ⓘ 的都能点开看说明') + '</h2>' +
     '<div class="grid">' + cards + '</div>' +
     '<h2>我的自定义模式</h2>' +
-    '<div class="grid">' + (custom || '<div class="card mode add" data-k="custom">＋ 新建自定义模式</div>') + '</div>' +
+    '<div class="grid">' + (custom || '') +
+      '<div class="card mode add" data-k="custom">＋ 新建自定义模式</div></div>' +
     '<h2>题目导入</h2>' +
     '<div class="grid"><div class="card mode" data-k="import">' +
       '<b>导入题目 ＋' + I('从 txt / md / docx / pdf 或截图导入真题；切题是自动的，保存前可逐题校对') + '</b>' +
@@ -884,6 +885,19 @@ async function renderSettings() {
       '<div class="row"><button class="sm" id="n-sync">从电脑同步题库</button>' +
       '<button class="sm" id="n-gh">从 GitHub 更新题库</button>' +
       '<button class="sm" id="n-reload">重新加载页面</button></div></div>') : '') +
+    '<h2>前端热更' + I('不重装 APK：从电脑拉 4 个静态文件到本机热更目录，刷新即生效；出问题可一键回退内置版') + '</h2>' +
+    '<div class="card">' +
+    '<div class="set-row"><div class="label">当前前端</div><div class="ctl" id="h-ver">读取中…</div></div>' +
+    '<label class="field"><span>电脑地址（跑着 kaogong 的那台，同局域网）</span>' +
+      '<input id="h-base" value="' + esc(CFG.pcBase || '') + '" placeholder="http://192.168.41.158:8300"></label>' +
+    '<div class="row"><button class="sm" id="h-pull">从电脑拉最新前端</button>' +
+    '<button class="sm ghost" id="h-reset">回退到内置版本</button></div>' +
+    '<div id="h-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div></div>' +
+    '<h2>从电脑同步进度' + I('同一局域网直连，不用 GitHub：拉到后按对端设备存起来，仍走「合并」逐题取舍') + '</h2>' +
+    '<div class="card"><div class="row">' +
+      '<input id="p-base" value="' + esc(CFG.pcBase || '') + '" placeholder="http://192.168.41.158:8300" style="flex:1;min-width:170px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)">' +
+      '<button class="sm" id="p-pull">拉电脑进度</button></div>' +
+    '<div id="p-out" class="meta" style="margin-top:8px;font-size:.86em;color:var(--muted)"></div></div>' +
     '<h2>进度同步（GitHub）' + I('只上传本机自己那一份、只写 progress/dev-<本机id>.json；不碰别人的文件，所以不会冲突') + '</h2>' +
     '<div class="card">' +
     '<div class="set-row"><div class="label">本机设备</div><div class="ctl">' +
@@ -915,6 +929,42 @@ async function renderSettings() {
     $('#n-reload').onclick = () => { try { native.reloadPage(); } catch (e) { location.reload(); } };
   }
 
+  api('/api/hot/info').then(h => {
+    const el = $('#h-ver');
+    if (el) el.textContent = (h.ver || '?') + (h.hot ? ' · 热更（已覆盖）' : ' · 内置');
+  }).catch(() => {});
+
+  $('#h-pull').onclick = async () => {
+    const base = $('#h-base').value.trim();
+    if (!base) return toast('先填电脑地址');
+    CFG.pcBase = base; saveCfg();
+    $('#h-out').textContent = '拉取中…';
+    try {
+      const r = await post('/api/hot/pull', { base: base });
+      if (!r.ok) { $('#h-out').textContent = '失败：' + (r.error || ''); return; }
+      $('#h-out').textContent = '已更新 ' + Object.keys(r.files || {}).length + ' 个文件（' + (r.ver || '') + '），正在刷新…';
+      setTimeout(() => location.reload(), 800);
+    } catch (e) { $('#h-out').textContent = '失败：' + e.message; }
+  };
+  $('#h-reset').onclick = async () => {
+    try {
+      const r = await post('/api/hot/reset', {});
+      $('#h-out').textContent = r.removed ? '已回退到内置版本，正在刷新…' : '本来就在用内置版本';
+      if (r.removed) setTimeout(() => location.reload(), 800);
+    } catch (e) { $('#h-out').textContent = '失败：' + e.message; }
+  };
+  $('#p-pull').onclick = async () => {
+    const base = $('#p-base').value.trim();
+    if (!base) return toast('先填电脑地址');
+    CFG.pcBase = base; saveCfg();
+    $('#p-out').textContent = '拉取中…';
+    try {
+      const r = await post('/api/progress/pull_pc', { base: base });
+      $('#p-out').textContent = r.ok
+        ? ('已拉到电脑进度 ' + r.rows + ' 条，去「进度 → 合并」逐题取舍')
+        : ('失败：' + (r.error || ''));
+    } catch (e) { $('#p-out').textContent = '失败：' + e.message; }
+  };
   $('#g-save').onclick = async () => {
     const body = { repo: $('#g-repo').value.trim(), branch: $('#g-branch').value.trim(), dir: $('#g-dir').value.trim() };
     const tk = $('#g-token').value.trim();

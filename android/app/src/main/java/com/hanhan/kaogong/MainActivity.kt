@@ -3,13 +3,17 @@ package com.hanhan.kaogong
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -65,6 +69,28 @@ class MainActivity : Activity() {
             settings.databaseEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            // Android WebView 默认**不处理** <input type="file">：不实现 onShowFileChooser
+            // 的话前端「选择文件 / 选择图片」点了毫无反应（只有长按能弹出"保存图片"）。
+            // 这里把它接到系统文件选择器，选完在 onActivityResult 里把 Uri 交回网页。
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    view: WebView?, cb: ValueCallback<Array<Uri>>?, params: FileChooserParams?
+                ): Boolean {
+                    fcCallback?.onReceiveValue(null)
+                    fcCallback = cb
+                    val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    return try {
+                        this@MainActivity.startActivityForResult(intent, FC_REQ)
+                        true
+                    } catch (e: Exception) {
+                        fcCallback = null
+                        false
+                    }
+                }
+            }
             webViewClient = WebViewClient()
             // 去掉 ActionBar 后，原生动作（同步题库 / 更新题库 / 重载）改由网页设置页经此桥调用
             addJavascriptInterface(Bridge(), "KaogongNative")
@@ -102,6 +128,38 @@ class MainActivity : Activity() {
 
     // ---------------- 首次准备 / 启动 ----------------
 
+    private var fcCallback: ValueCallback<Array<Uri>>? = null
+    private val FC_REQ = 0x51
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FC_REQ) {
+            val cb = fcCallback ?: return
+            fcCallback = null
+            var uris: Array<Uri>? = null
+            if (resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                uris = when {
+                    clip != null -> Array(clip.itemCount) { clip.getItemAt(it).uri }
+                    data.data != null -> arrayOf(data.data!!)
+                    else -> null
+                }
+            }
+            cb.onReceiveValue(uris)
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    /** 热更目录：应用专属外部目录，adb 直接 push 即可（不需要 root / debuggable）。 */
+    private fun hotDir(): String {
+        val ext = getExternalFilesDir(null) ?: return ""
+        val hot = File(ext, "hot")
+        hot.mkdirs()
+        File(hot, "static").mkdirs()
+        File(hot, "py").mkdirs()
+        return hot.absolutePath
+    }
+
     private fun firstRun() {
         try {
             root.mkdirs()
@@ -128,7 +186,7 @@ class MainActivity : Activity() {
         boot = Python.getInstance().getModule("kgboot")
         port = boot!!.callAttr(
             "start", root.absolutePath, File(root, "static").absolutePath,
-            prefs.getString("remote", "") ?: "", port
+            prefs.getString("remote", "") ?: "", port, hotDir()
         ).toInt()
     }
 
