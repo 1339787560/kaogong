@@ -158,6 +158,7 @@ async function route() {
   try {
     await ensureToken();
     if (isPractice) return renderPractice();
+    if (h.indexOf('#/import') === 0) return renderImport();
     if (h.indexOf('#/progress') === 0) return renderProgress();
     if (h.indexOf('#/settings') === 0) return renderSettings();
     return renderIndex();
@@ -174,8 +175,8 @@ const MODES = [
   { k: 'kadian', name: '考点练习', tip: '按细分考点抽题。考点名来自「大类 / 考点-考法」的末段', pick: 'kadian' },
   { k: 'exam', name: '模考练习', tip: '按一套真题整卷顺序出题并倒计时（90 秒/题），可提前交卷', pick: 'paper', args: { mode: 'paper' }, timed: true },
   { k: 'zhenti', name: '真题练习', tip: '按一套真题整卷出题，不限时', pick: 'paper', args: { mode: 'paper' } },
-  { k: 'material', name: '材料题练习', tip: '按资料分析的一段材料出题，材料下的多道小题一起做', pick: 'material', args: { mode: 'material' } },
-  { k: 'custom', name: '自定义练习', tip: '按模块 / 考点 / 地区 / 年份范围筛题，存成模式后会出现在下面', pick: 'custom' }
+  { k: 'material', name: '材料题练习', tip: '按资料分析的一段材料出题，材料下的多道小题一起做', pick: 'material', args: { mode: 'material' } }
+  // 自定义模式不占内建位：新建 / 管理统一走下方「我的自定义模式」区
 ];
 
 async function loadBoot(force) {
@@ -218,9 +219,16 @@ async function renderIndex() {
   app.innerHTML = '<h2>题库索引' + I('挑一种模式开始刷题；带 ⓘ 的都能点开看说明') + '</h2>' +
     '<div class="grid">' + cards + '</div>' +
     '<h2>我的自定义模式</h2>' +
-    '<div class="grid">' + (custom || '<div class="card mode add" data-k="custom">＋ 新建自定义模式</div>') + '</div>';
+    '<div class="grid">' + (custom || '<div class="card mode add" data-k="custom">＋ 新建自定义模式</div>') + '</div>' +
+    '<h2>题目导入</h2>' +
+    '<div class="grid"><div class="card mode" data-k="import">' +
+      '<b>导入题目 ＋' + I('从 txt / md / docx / pdf 或截图导入真题；切题是自动的，保存前可逐题校对') + '</b>' +
+      '<span class="meta">txt / docx / pdf / 截图 OCR</span></div></div>';
 
-  $$('.mode[data-k]').forEach(el => el.addEventListener('click', () => onMode(el.getAttribute('data-k'))));
+  $$('.mode[data-k]').forEach(el => el.addEventListener('click', () => {
+    if (el.getAttribute('data-k') === 'import') return go('#/import');
+    onMode(el.getAttribute('data-k'));
+  }));
   $$('.mode[data-cid]').forEach(el => el.addEventListener('click', ev => {
     if (ev.target.closest('[data-del]')) return;
     const id = +el.getAttribute('data-cid');
@@ -319,7 +327,7 @@ async function startSession(opts) {
   q.set('size', String(size));
   if (opts.mode) q.set('mode', opts.mode);
   if (opts.mode_id) q.set('mode_id', String(opts.mode_id));
-  ['module', 'category', 'kadian', 'region', 'paper', 'year', 'ref'].forEach(k => {
+  ['module', 'category', 'kadian', 'region', 'paper', 'year', 'ref', 'origin'].forEach(k => {
     if (opts[k]) q.set(k, opts[k]);
   });
   toast('正在取题…');
@@ -518,11 +526,11 @@ function renderQ() {
 
   main.innerHTML =
     '<div class="qhead">' +
-      '<span class="tag">' + esc(c.module || '') + '</span>' +
-      (c.category ? '<span class="tag">' + esc(c.category) + '</span>' : '') +
-      (c.kadian ? '<span class="tag">' + esc(String(c.kadian).split('/').pop()) + '</span>' : '') +
-      (c.region ? '<span class="tag">' + esc(c.region) + '</span>' : '') +
       (c.year ? '<span class="tag">' + esc(c.year) + '</span>' : '') +
+      (c.region ? '<span class="tag">' + esc(c.region) + '</span>' : '') +
+      (c.module ? '<span class="tag">' + esc(c.module) + '</span>' : '') +
+      (c.kadian ? '<span class="tag">' + esc(String(c.kadian).split('/').pop()) + '</span>' : '') +
+      (c.category ? '<span class="tag">' + esc(c.category) + '</span>' : '') +
       (isMulti ? '<span class="tag">多选</span>' : '') +
     '</div>' + mat +
     '<div class="stem">' + blanks(c.stem) + '</div>' +
@@ -927,6 +935,198 @@ async function renderSettings() {
     $('#tr-n').textContent = '共 ' + (r.count || 0) + ' 条留档';
     toast('已清空 ' + (r.purged || 0) + ' 条');
   };
+}
+
+// ---------------- 导入题目 ----------------
+const IMP = { items: [], hint: '', warning: '', busy: false };
+
+function draftCard(it, i) {
+  const opts = (it.options || []).map(o =>
+    '<div class="row" style="margin-top:6px"><b style="width:1.4em">' + esc(o.key) + '</b>' +
+    '<input id="im-o' + i + '-' + esc(o.key) + '" value="' + esc(o.label || '') + '" style="flex:1"></div>').join('');
+  const warn = (it.warn || []).length
+    ? '<div class="verdict warn" style="margin:6px 0">' + esc((it.warn || []).join('；')) + '</div>' : '';
+  return '<div class="card" style="margin-bottom:10px">' +
+    '<div class="row" style="justify-content:space-between">' +
+      '<label class="switch"><input type="checkbox" id="im-c' + i + '" checked>第 ' + (i + 1) + ' 题</label>' +
+      '<span class="tag">' + esc(it.qtype || 'single') + '</span></div>' + warn +
+    '<label class="field"><span>题干</span>' +
+      '<textarea id="im-s' + i + '" rows="2" style="width:100%;font:inherit;padding:8px;border-radius:8px;' +
+      'border:1px solid var(--line);background:var(--panel);color:var(--text)">' +
+      esc((it.stem || '').replace(/<br\s*\/?>/gi, '\n')) + '</textarea></label>' +
+    opts +
+    '<label class="field"><span>答案（多选写多个字母，判断写 A=正确 B=错误）</span>' +
+      '<input id="im-a' + i + '" value="' + esc(it.answer || '') + '"></label>' +
+    '<label class="field"><span>解析</span>' +
+      '<textarea id="im-an' + i + '" rows="2" style="width:100%;font:inherit;padding:8px;border-radius:8px;' +
+      'border:1px solid var(--line);background:var(--panel);color:var(--text)">' +
+      esc(it.analysis || '') + '</textarea></label></div>';
+}
+
+async function renderImport() {
+  const app = $('#app');
+  app.innerHTML = '<div class="loading">加载中…</div>';
+  const boot = await loadBoot();
+  const mods = (boot.modules || []).map(x => '<option>' + esc(x.module) + '</option>').join('');
+  app.innerHTML =
+    '<h2>导入题目' + I('支持 txt / md / docx / pdf 与截图。自动切题一定有瑕疵（OCR 同形字、PDF 断行），保存前请逐题校对') + '</h2>' +
+    '<div class="card"><div class="row">' +
+      '<button class="primary" id="im-file">选择文件</button>' +
+      '<button id="im-img">选择图片</button>' +
+      '<button class="ghost" id="im-paste">粘贴文本</button>' +
+    '</div>' +
+    '<input type="file" id="im-f" style="display:none" accept=".txt,.md,.docx,.pdf">' +
+    '<input type="file" id="im-fi" style="display:none" accept="image/*">' +
+    '<div id="im-status" style="margin-top:8px;color:var(--muted);font-size:.86em"></div>' +
+    '<div id="im-pastebox" style="display:none;margin-top:8px">' +
+      '<textarea id="im-text" rows="8" style="width:100%;font:inherit;padding:8px;border-radius:8px;' +
+      'border:1px solid var(--line);background:var(--panel);color:var(--text)" ' +
+      'placeholder="把题目正文粘进来，例如：&#10;1. 题干……&#10;A. 甲  B. 乙  C. 丙  D. 丁&#10;【答案】B&#10;【解析】……"></textarea>' +
+      '<div class="row end" style="margin-top:6px"><button class="primary sm" id="im-dopaste">切题</button></div>' +
+    '</div></div>' +
+    '<div id="im-draft"></div>' +
+    '<h2>我上传的题目' + I('只列 origin=我的 的题；可按关键词/模块筛选。删除只影响你自己导入的题') + '</h2>' +
+    '<div class="card"><div class="row">' +
+      '<input id="im-q" placeholder="搜题干 / 题号" style="flex:1;min-width:120px">' +
+      '<select id="im-mod" style="flex:1;min-width:110px"><option value="">全部模块</option>' + mods + '</select>' +
+      '<button class="sm ghost" id="im-search">筛选</button>' +
+      '<button class="sm" id="im-practice">练这批</button>' +
+    '</div></div><div id="im-mine"></div>';
+
+  const status = msg => { const el = $('#im-status'); if (el) el.textContent = msg || ''; };
+
+  async function upload(url, file) {
+    status('识别中…（大文件/图片需要几秒）');
+    IMP.busy = true;
+    try {
+      const r = await fetch(url + '?name=' + encodeURIComponent(file.name || 'paste.txt'),
+        { method: 'POST', body: file });
+      const j = await r.json();
+      applyExtract(j);
+    } catch (e) {
+      status('识别失败：' + e.message);
+    } finally { IMP.busy = false; }
+  }
+
+  function applyExtract(j) {
+    if (!j.ok) { status('识别失败：' + (j.error || '')); return; }
+    IMP.items = j.items || [];
+    IMP.hint = j.paper_hint || '';
+    IMP.warning = j.warning || '';
+    status('抽到 ' + (j.chars || 0) + ' 字，切成 ' + IMP.items.length + ' 题' +
+      (IMP.warning ? '（' + IMP.warning + '）' : ''));
+    renderDraft(mods);
+  }
+
+  $('#im-file').onclick = () => $('#im-f').click();
+  $('#im-img').onclick = () => $('#im-fi').click();
+  $('#im-f').onchange = e => { const f = e.target.files[0]; if (f) upload('/api/import/file', f); };
+  $('#im-fi').onchange = e => { const f = e.target.files[0]; if (f) upload('/api/import/ocr', f); };
+  $('#im-paste').onclick = () => {
+    const b = $('#im-pastebox'); b.style.display = b.style.display === 'none' ? '' : 'none';
+  };
+  $('#im-dopaste').onclick = () => {
+    const txt = $('#im-text').value || '';
+    if (!txt.trim()) return toast('先粘贴题目文本');
+    upload('/api/import/file', new Blob([txt], { type: 'text/plain' }));
+  };
+  $('#im-search').onclick = () => { IMP.page = 1; loadMine(); };
+  $('#im-q').onkeydown = e => { if (e.key === 'Enter') { IMP.page = 1; loadMine(); } };
+  $('#im-practice').onclick = () => startSession({ mode: 'new', origin: 'mine', label: '我上传的题' });
+
+  await loadMine();
+  if (IMP.items.length) renderDraft(mods);
+}
+
+function renderDraft(mods) {
+  const box = $('#im-draft');
+  if (!box) return;
+  if (!IMP.items.length) { box.innerHTML = ''; return; }
+  box.innerHTML = '<h2>识别结果（' + IMP.items.length + ' 题）</h2>' +
+    '<div class="card" style="margin-bottom:10px">' +
+      '<label class="field" style="margin:0"><span>试卷名（这批题的试卷分组）</span>' +
+        '<input id="im-paper" value="' + esc(IMP.hint || '') + '" placeholder="如 2023年四川省考行测"></label>' +
+      '<div class="row" style="margin-top:8px">' +
+        '<label class="field" style="flex:1;margin:0"><span>模块</span><select id="im-m2">' +
+          '<option value="">未分类</option>' + mods + '</select></label>' +
+        '<label class="field" style="flex:1;margin:0"><span>地区</span><input id="im-region" placeholder="如 四川"></label>' +
+        '<label class="field" style="flex:1;margin:0"><span>年份</span><input id="im-year" placeholder="如 2023"></label>' +
+      '</div>' +
+      '<div class="row end" style="margin-top:10px">' +
+        '<button class="ghost sm" id="im-all">全选 / 全不选</button>' +
+        '<button class="primary" id="im-save">保存入库</button></div>' +
+    '</div>' + IMP.items.map(draftCard).join('');
+
+  $('#im-all').onclick = () => {
+    const boxes = $$('#im-draft input[type=checkbox]');
+    const allOn = boxes.every(b => b.checked);
+    boxes.forEach(b => { b.checked = !allOn; });
+  };
+  $('#im-save').onclick = async () => {
+    const pick = [];
+    IMP.items.forEach((it, i) => {
+      const cb = $('#im-c' + i);
+      if (!cb || !cb.checked) return;
+      const opts = (it.options || []).map(o => {
+        const el = $('#im-o' + i + '-' + o.key);
+        const label = el ? el.value : (o.label || '');
+        return { key: o.key, label: label, html: label };
+      });
+      pick.push({
+        stem: ($('#im-s' + i).value || '').replace(/\n/g, '<br>'),
+        answer: ($('#im-a' + i).value || '').toUpperCase(),
+        analysis: $('#im-an' + i).value || '',
+        qtype: it.qtype || 'single', options: opts
+      });
+    });
+    if (!pick.length) return toast('没有勾选任何题目');
+    try {
+      const r = await post('/api/import/save', {
+        items: pick, paper: $('#im-paper').value.trim(),
+        module: $('#im-m2').value, region: $('#im-region').value.trim(),
+        year: $('#im-year').value.trim()
+      });
+      toast('已入库 ' + r.inserted + ' 题' + ((r.skipped || []).length ? '，跳过 ' + r.skipped.length : ''));
+      IMP.items = []; IMP.hint = '';
+      renderDraft(mods);
+      loadMine();
+    } catch (e) { toast('保存失败：' + e.message); }
+  };
+}
+
+async function loadMine() {
+  const box = $('#im-mine');
+  if (!box) return;
+  box.innerHTML = '<div class="loading">加载中…</div>';
+  const q = new URLSearchParams();
+  const kw = ($('#im-q') || {}).value, mod = ($('#im-mod') || {}).value;
+  if (kw) q.set('q', kw.trim());
+  if (mod) q.set('module', mod);
+  q.set('size', '50');
+  q.set('page', String(IMP.page || 1));
+  try {
+    const r = await api('/api/import/mine?' + q.toString());
+    const rows = r.rows || [];
+    box.innerHTML = '<div class="card" style="padding:8px 12px"><span class="meta">共 ' +
+      (r.total || 0) + ' 题' + ((r.papers || []).length ? ' · 试卷 ' + (r.papers || []).length + ' 套' : '') +
+      '</span></div>' +
+      '<table class="list"><thead><tr><th>题号</th><th>模块</th><th>试卷</th><th>答案</th><th>状态</th><th></th></tr></thead><tbody>' +
+      (rows.length ? rows.map(x => '<tr><td>' + esc(x.qid) + '</td><td>' + esc(x.module || '—') +
+        '</td><td>' + esc((x.paper || '—').slice(0, 18)) + '</td><td>' + esc(x.answer || '—') +
+        '</td><td>' + esc(x.status === 'new' ? '未做' : '已接触') + '</td>' +
+        '<td><button class="sm ghost" data-del="' + x.id + '">删除</button></td></tr>').join('')
+        : '<tr><td colspan="6" class="empty">还没有导入过题目</td></tr>') + '</tbody></table>';
+    $$('[data-del]', box).forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('删除这道题？（只影响你自己导入的题）')) return;
+      try {
+        await post('/api/manage/delete', { id: +b.getAttribute('data-del') });
+        toast('已删除');
+        loadMine();
+      } catch (e) { toast('删除失败：' + e.message); }
+    }));
+  } catch (e) {
+    box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+  }
 }
 
 // ---------------- 启动 ----------------

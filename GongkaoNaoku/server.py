@@ -13,6 +13,7 @@ import migrate_v2
 import migrate_v4
 import progress_sync
 import github_sync
+import import_qa
 
 # ---------- 多用户（纯本地身份标识，最多 3 个账号） ----------
 DEFAULT_UID = "u1"
@@ -550,6 +551,31 @@ def _new_my_qid():
     return "M%06d" % n
 
 
+def insert_mine(vals, opts, qtype="single"):
+    """自建题入库：手工新建（/api/manage/save）与批量导入（/api/import/save）共用。
+
+    qtype 支持 single / multi / judge —— 原 manage 那条硬编码 single，导入多选会丢语义。
+    """
+    qid = _new_my_qid()
+    refs = extract_imgs(vals.get("stem", ""))
+    db().execute("""INSERT INTO qdb.questions
+        (qid,module,category,kadian,region,year,paper,ask_model,reasoning,fastest,pitfalls,mother,
+         stem,options,answer,analysis,material,material_ref,doubt,related,img_refs,has_image,
+         path,freq,qtype,source,n_paper,origin,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (qid, vals.get("module", ""), vals.get("category", ""), vals.get("kadian", ""),
+                  vals.get("region", ""), vals.get("year", ""), vals.get("paper", ""),
+                  vals.get("ask_model", ""), vals.get("reasoning", ""), vals.get("fastest", ""),
+                  vals.get("pitfalls", ""), vals.get("mother", ""), vals.get("stem", ""),
+                  json.dumps(opts or [], ensure_ascii=False), vals.get("answer", ""),
+                  vals.get("analysis", ""), vals.get("material", ""), "", "", "",
+                  refs, 1 if refs else 0,
+                  "", 1, qtype, "自建", 1, "mine", now(), now()))
+    db().commit()
+    return q_one("SELECT id FROM qdb.questions WHERE qid=?", (qid,))["id"], qid
+
+
+
 def extract_imgs(text):
     """从 HTML 里抠出 /90-图片/ 引用（与 parse.py 同口径）。"""
     refs = re.findall(r"/90-图片/[^\"' )>]+", text or "")
@@ -1038,6 +1064,9 @@ class Handler(BaseHTTPRequestHandler):
         # 图片上传走原始字节（浏览器 fetch(body: file) 直传），不解析 JSON
         if path == "/api/upload":
             return self.api_upload(u.query)
+        if path in ("/api/import/file", "/api/import/ocr"):
+            return self.api_import_blob(path, u.query)
+
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b"{}"
         try:
@@ -1084,6 +1113,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/github/test": self.api_github_test,
             "/api/github/push": self.api_github_push,
             "/api/github/pull": self.api_github_pull,
+            # v2：题目导入（文件 / 图片 → 切题 → 入库）
+            "/api/import/save": self.api_import_save,
         }
         fn = routes.get(path)
         if fn:
@@ -1171,6 +1202,7 @@ class Handler(BaseHTTPRequestHandler):
     def api(self, path, g):
         # v2：多设备进度（快照/差异/合并/垃圾箱）+ 自定义模式
         if path.startswith("/api/progress/") or path.startswith("/api/device/") \
+                or path.startswith("/api/import/") \
                 or path.startswith("/api/github/") \
                 or path == "/api/trash" or path == "/api/modes":
             return self.api_v2_get(path, g)
@@ -1266,6 +1298,8 @@ class Handler(BaseHTTPRequestHandler):
                 cond += " AND q.year<=?"; args.append(_f("year_to"))
             if _f("paper"):
                 cond += " AND q.paper=?"; args.append(_f("paper"))
+            if _f("origin"):
+                cond += " AND q.origin=?"; args.append(_f("origin"))
             if _f("source"):
                 cond += " AND q.source=?"; args.append(_f("source"))
             ref = g("ref")
@@ -1700,6 +1734,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, github_sync.list_remote(github_sync.get_config(db()), d["id"]))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        if path == "/api/import/mine":
+            return self.api_import_mine(g)
         if path == "/api/modes":
             return self._send(200, {"rows": progress_sync.modes_list(db())})
         return self._send(404, {"error": "no route"})
@@ -1796,6 +1832,100 @@ class Handler(BaseHTTPRequestHandler):
                 out["errors"].append({"name": it.get("name"), "error": "%s: %s" % (type(e).__name__, e)})
         out["peers"] = progress_sync.list_peers(db())
         return self._send(200, out)
+
+
+    # ---------- v2：题目导入 ----------
+    def api_import_blob(self, path, query):
+        """文件 / 图片原始字节 → 抽文本 → 切题草稿（只返回，不写库）。
+
+        POST /api/import/file?name=xx.docx    POST /api/import/ocr?name=xx.png
+        不要求 token：抽题是纯读取，写库才在 /api/import/save 校验身份。
+        """
+        qs = urllib.parse.parse_qs(query)
+        name = (qs.get("name") or [""])[0] or ("photo.png" if path.endswith("/ocr") else "upload.txt")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._send(400, {"error": "空文件"})
+        if n > 40 * 1024 * 1024:
+            return self._send(413, {"error": "文件超过 40MB"})
+        data = self.rfile.read(n)
+        try:
+            r = import_qa.extract_text(name, data, OCRBIN)
+        except (ValueError, RuntimeError) as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        text = r.get("text") or ""
+        hint, items = import_qa.split_questions_ex(text)
+        return self._send(200, {"ok": True, "kind": r.get("kind"), "name": name,
+                                "chars": len(text), "text": text[:20000],
+                                "warning": r.get("warning") or "",
+                                "paper_hint": hint,
+                                "count": len(items), "items": items})
+
+    def api_import_save(self, p):
+        """导入草稿 → 入库（origin='mine'，source='自建'）。items 里可覆盖题干/选项/答案/解析。"""
+        need_uid(p.get("token"))
+        items = p.get("items")
+        if not isinstance(items, list) or not items:
+            return self._send(400, {"error": "items 不能为空"})
+        meta = {k: (p.get(k) or "") for k in
+                ("module", "category", "kadian", "region", "year", "paper")}
+        ids, skipped = [], []
+        with _LOCK:
+            for i, it in enumerate(items[:300]):
+                try:
+                    stem = (it.get("stem") or "").strip()
+                    if not stem:
+                        skipped.append({"i": i, "why": "题干为空"})
+                        continue
+                    opts = [{"key": str(o.get("key") or "").upper()[:1],
+                             "label": plain_text(o.get("html") or o.get("label") or ""),
+                             "html": o.get("html") or o.get("label") or "",
+                             "is_answer": False}
+                            for o in (it.get("options") or []) if o.get("key")]
+                    vals = dict(meta)
+                    vals["stem"] = stem
+                    for k in ("answer", "analysis", "material"):
+                        if it.get(k) is not None:
+                            vals[k] = it.get(k) or ""
+                    vals["answer"] = re.sub(r"[^A-F]", "", (vals.get("answer") or "").upper())
+                    qt = (it.get("qtype") or "single").lower()
+                    if qt not in ("single", "multi", "judge"):
+                        qt = "single"
+                    new_id, qid = insert_mine(vals, opts, qt)
+                    ids.append({"id": new_id, "qid": qid})
+                except Exception as e:
+                    skipped.append({"i": i, "why": "%s: %s" % (type(e).__name__, e)})
+        return self._send(200, {"ok": True, "inserted": len(ids), "skipped": skipped,
+                                "items": ids, "paper": meta.get("paper", "")})
+
+    def api_import_mine(self, g):
+        """我上传的题目列表（支持关键词 / 模块 / 试卷筛选）。"""
+        page = max(1, _int(g("page"), 1))
+        size = max(1, min(100, _int(g("size"), 30)))
+        uid = need_uid(g("token"))
+        cond, args = ["q.origin='mine'"], []
+        if g("module"):
+            cond.append("q.module=?"); args.append(g("module"))
+        if g("paper"):
+            cond.append("q.paper=?"); args.append(g("paper"))
+        kw = (g("q") or "").strip()
+        if kw:
+            cond.append("(q.stem LIKE ? OR q.qid LIKE ?)"); args += ["%" + kw + "%"] * 2
+        w = " AND ".join(cond)
+        total = q_one("SELECT COUNT(*) n FROM qdb.questions q WHERE " + w, tuple(args))["n"]
+        rows = q_all("SELECT q.id,q.qid,q.module,q.category,q.kadian,q.region,q.year,q.paper,"
+                     "q.answer,q.qtype,q.has_image,q.created_at,"
+                     "IFNULL(s.status,'new') status FROM qdb.questions q "
+                     "LEFT JOIN srs s ON s.qid=q.qid AND s.user_id=? WHERE " + w +
+                     " ORDER BY q.id DESC LIMIT ? OFFSET ?",
+                     (uid, *args, size, (page - 1) * size))
+        papers = q_all("SELECT paper, COUNT(*) n FROM qdb.questions WHERE origin='mine' "
+                       "AND paper!='' GROUP BY paper ORDER BY n DESC LIMIT 50")
+        return self._send(200, {"total": total, "page": page, "size": size,
+                                "rows": rows, "papers": papers})
+
 
     # ---------- 平板同步：题库（整库）+ 学习状态（JSON） ----------
     def api_sync_info(self):
@@ -1974,24 +2104,8 @@ class Handler(BaseHTTPRequestHandler):
                 db().execute("UPDATE qdb.questions SET " + ",".join(sets) + " WHERE id=?", tuple(args))
                 db().commit()
                 return self._send(200, {"ok": True, "id": qid_int, "qid": r["qid"]})
-            qid = _new_my_qid()
-            refs = extract_imgs(vals.get("stem", ""))
-            db().execute("""INSERT INTO qdb.questions
-                (qid,module,category,kadian,region,year,paper,ask_model,reasoning,fastest,pitfalls,mother,
-                 stem,options,answer,analysis,material,material_ref,doubt,related,img_refs,has_image,
-                 path,freq,qtype,source,n_paper,origin,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (qid, vals.get("module", ""), vals.get("category", ""), vals.get("kadian", ""),
-                          vals.get("region", ""), vals.get("year", ""), vals.get("paper", ""),
-                          vals.get("ask_model", ""), vals.get("reasoning", ""), vals.get("fastest", ""),
-                          vals.get("pitfalls", ""), vals.get("mother", ""), vals.get("stem", ""),
-                          json.dumps(opts or [], ensure_ascii=False), vals.get("answer", ""),
-                          vals.get("analysis", ""), vals.get("material", ""), "", "", "",
-                          refs, 1 if refs else 0,
-                          "", 1, "single", "自建", 1, "mine", now(), now()))
-            db().commit()
-            new = q_one("SELECT id FROM qdb.questions WHERE qid=?", (qid,))
-        return self._send(200, {"ok": True, "id": new["id"], "qid": qid})
+            new_id, qid = insert_mine(vals, opts)
+        return self._send(200, {"ok": True, "id": new_id, "qid": qid})
 
     def api_manage_delete(self, p):
         need_uid(p.get("token"))
