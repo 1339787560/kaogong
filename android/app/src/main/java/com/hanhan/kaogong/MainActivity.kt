@@ -190,14 +190,29 @@ class MainActivity : Activity() {
         ).toInt()
     }
 
+    /** 从 index.html 里取出前端版本标记（kg-app-ver 的 content） */
+    private fun verOf(text: String): String {
+        val m = Regex("kg-app-ver\"\\s+content=\"([^\"]+)\"").find(text)
+        return m?.groupValues?.getOrNull(1) ?: ""
+    }
+
     private fun copyStatic() {
         val dst = File(root, "static")
-        val ver = packageManager.getPackageInfo(packageName, 0).versionCode
-        if (dst.exists() && prefs.getInt("staticVer", -1) == ver) return
+        // 判据用**前端自己的版本标记**，不再用 versionCode：
+        // 之前用 versionCode，只 bump kg-app-ver 而不 bump versionCode 时装上新包设备里
+        // 仍是旧前端（这个坑踩过 3 次，改成读标记后永久消失）。
+        val want = try {
+            assets.open("static/index.html").use { ins ->
+                verOf(ByteArray(2048).let { buf ->
+                    val n = ins.read(buf); String(buf, 0, maxOf(0, n), Charsets.UTF_8)
+                })
+            }
+        } catch (e: Exception) { "" }
+        val have = try { verOf(File(dst, "index.html").readText()) } catch (e: Exception) { "" }
+        if (dst.exists() && want.isNotEmpty() && have == want) return
         dst.deleteRecursively()
         dst.mkdirs()
         copyAssetDir("static", dst)
-        prefs.edit().putInt("staticVer", ver).apply()
     }
 
     private fun copyAssetDir(assetPath: String, dst: File) {

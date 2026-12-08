@@ -1489,9 +1489,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/heatmap":
             days = max(30, min(365, _int(g("days"), 120)))
             uid = need_uid(g("token"))
+            # 必须是**连续** N 天：只回有记录的日子的话，前端画出来是稀疏方块，
+            # 没有时间轴、也标不出日期（手机上完全看不出哪天是哪天）。
             rows = q_all("""SELECT date(ts) d, COUNT(*) n FROM reviews WHERE user_id=?
-                            GROUP BY date(ts) ORDER BY d DESC LIMIT ?""", (uid, days))
-            return self._send(200, {"days": [{"d": r["d"], "n": r["n"]} for r in reversed(rows)]})
+                            GROUP BY date(ts)""", (uid,))
+            got = {r["d"]: r["n"] for r in rows}
+            # ⚠ 变量名不能叫 today：那会让整个 api() 里的 today 变成局部变量，
+            # 上面 /api/bootstrap 的 today() 调用直接 UnboundLocalError（实测 500）。
+            _t0 = datetime.date.today()
+            out = []
+            for back in range(days - 1, -1, -1):
+                d = (_t0 - datetime.timedelta(days=back)).isoformat()
+                out.append({"d": d, "n": got.get(d, 0)})
+            return self._send(200, {"days": out})
 
         if path == "/api/streak":
             uid = need_uid(g("token"))
@@ -1789,10 +1799,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pc/info":
             return self._send(200, {"base": pc_base(), "default": DEFAULT_PC_BASE})
         if path == "/api/hot/info":
+            # hot 只在**真的有覆盖文件**时为真：目录存在但空（比如刚回退过）不算，
+            # 否则设置页会显示「热更（已覆盖）」，与实际生效的内置版不符。
+            ov = [f for f in ("index.html", "app.js", "style.css", "sw.js")
+                  if HOT_STATIC and os.path.isfile(os.path.join(HOT_STATIC, f))]
             return self._send(200, {
-                "hot": bool(HOT_STATIC and os.path.isdir(HOT_STATIC)),
-                "dir": HOT_STATIC, "static": STATIC, "ver": app_ver(),
-                "files": sorted(os.listdir(HOT_STATIC)) if (HOT_STATIC and os.path.isdir(HOT_STATIC)) else [],
+                "hot": bool(ov), "dir": HOT_STATIC, "static": STATIC,
+                "files": ov, "ver": app_ver(),
             })
         if path == "/api/progress/export_lan":
             # 局域网 / 回环免 token 导出（平板「从电脑拉进度」用）；跨网段拒绝

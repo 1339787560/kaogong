@@ -131,6 +131,40 @@ document.addEventListener('mouseout', function (e) {
   if (host && _tip && _tip.host === host) tipClose();
 });
 
+/* 移动端：ⓘ 太小不好点 → 长按「ⓘ 或它左边的名称文本」2 秒弹提示；
+   PC 端仍走 hover。长按触发后吞掉随后的 click，避免刚弹出就被关掉。 */
+let _lpT = null, _lpShown = false;
+document.addEventListener('touchstart', function (e) {
+  const t = e.target;
+  const host = t.closest && t.closest('.info, h2, .set-row .label');
+  if (!host) return;
+  const box = host.classList.contains('info') ? host : host.querySelector('.info');
+  if (!box) return;
+  clearTimeout(_lpT); _lpShown = false;
+  _lpT = setTimeout(function () { _lpShown = true; showTip(box); }, 2000);
+}, { passive: true });
+document.addEventListener('touchend', function (e) {
+  clearTimeout(_lpT);
+  if (_lpShown) { _lpShown = false; if (e.cancelable) e.preventDefault(); }
+}, { passive: false });
+document.addEventListener('touchmove', function () { clearTimeout(_lpT); }, { passive: true });
+
+/* 图片点击放大：题干/材料/选项里的图都生效，点背景或再点图即关闭。 */
+function openImg(src) {
+  closeImg();
+  const box = document.createElement('div');
+  box.className = 'img-zoom'; box.id = 'kgimgzoom';
+  box.innerHTML = '<img src="' + String(src).replace(/"/g, '&quot;') + '" alt="">';
+  box.addEventListener('click', closeImg);
+  document.body.appendChild(box);
+}
+function closeImg() { const b = $('#kgimgzoom'); if (b) b.remove(); }
+document.addEventListener('click', function (e) {
+  const img = e.target.closest && e.target.closest('.stem img, .material img, .opt img, .analysis img');
+  if (img) { e.preventDefault(); openImg(img.getAttribute('src')); }
+});
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeImg(); });
+
 function closeSheet() { const m = $('#kgsheet'); if (m) m.remove(); }
 function sheet(title, items, onPick) {
   closeSheet();
@@ -354,7 +388,7 @@ async function startSession(opts) {
     recMode: recMode, timed: !!opts.timed,
     cards: cards, idx: 0,
     ans: {}, full: {}, revealed: {},
-    elapsed: 0, curMs: 0, lastTick: Date.now(), qStart: Date.now(),
+    elapsed: 0, curMs: 0, perQ: {}, lastTick: Date.now(), qStart: Date.now(),
     limitMs: opts.timed ? cards.length * 90000 : 0,
     query: q.toString(),              // 记住本次抽题条件，用于「做完自动续载」
     collapsed: !CFG.pinList           // 设置里「固定显示题号栏」= 默认不收起
@@ -425,9 +459,8 @@ function renderQList() {
   $$('.pnum', box).forEach(el => el.addEventListener('click', () => {
     const i = +el.getAttribute('data-i');
     if (i === s.idx) return;
-    s.idx = i; s.qStart = Date.now(); s.curMs = 0;   // 漏了 curMs=0 会让「本题用时」等于总时长
     $('#plist').classList.remove('open');
-    renderQList(); renderQ();
+    jumpTo(i);
   }));
   centerCurrent();
 }
@@ -542,9 +575,7 @@ function renderQ() {
 
   let actions = '';
   if (!a) {
-    actions = isMulti
-      ? '<button class="primary" id="submit" disabled>提交</button><span class="meta" style="color:var(--muted);font-size:.86em">多选，选完点提交</span>'
-      : '<span style="color:var(--muted);font-size:.88em">单选，点选项即作答</span>';
+    actions = isMulti ? '<button class="primary" id="submit" disabled>提交</button>' : '';
   } else if (!revealed) {
     actions = '<button class="primary" id="reveal">揭示答案</button>' +
       '<button class="ghost" id="nextq">下一题</button>';
@@ -563,7 +594,7 @@ function renderQ() {
       (c.module ? '<span class="tag">' + esc(c.module) + '</span>' : '') +
       (c.kadian ? '<span class="tag">' + esc(String(c.kadian).split('/').pop()) + '</span>' : '') +
       (c.category ? '<span class="tag">' + esc(c.category) + '</span>' : '') +
-      (isMulti ? '<span class="tag">多选</span>' : '') +
+      '<span class="tag">' + (isMulti ? '多选' : '单选') + '</span>' +
     '</div>' + mat +
     '<div class="stem">' + blanks(c.stem) + '</div>' +
     '<div class="opts">' + opts + '</div>' + verdict + analysis +
@@ -598,14 +629,26 @@ function renderQ() {
   updateTimes();
 }
 
+/* 切题的唯一入口。每题的用时存在 s.perQ[qid] 里：
+   离开当前题先落盘，进入目标题把之前的累计值接回来 —— 来回切不会清零。 */
+function jumpTo(i) {
+  const s = S.sess;
+  if (!s) return;
+  const cur = s.cards[s.idx];
+  if (cur) s.perQ[qidOf(cur)] = s.curMs || 0;
+  s.idx = i;
+  s.qStart = Date.now();
+  s.curMs = s.perQ[qidOf(s.cards[i])] || 0;
+  renderQList(); renderQ(); updateTimes();
+}
+
 async function gotoNext() {
   const s = S.sess;
   if (s.idx + 1 >= s.cards.length) {
     const more = await loadMore();
     if (!more) { toast('这一批已经做完了，换个模式继续'); return; }
   }
-  s.idx++; s.qStart = Date.now(); s.curMs = 0;
-  renderQList(); renderQ();
+  jumpTo(s.idx + 1);
 }
 
 function judge(fullCard, choice) {
@@ -802,10 +845,15 @@ async function renderProgress() {
   const hm = await api('/api/heatmap?days=120');
   const days = hm.days || [];
   const max = days.reduce((a, d) => Math.max(a, d.n), 0) || 1;
+  // 日期标注：每月 1 号必标，另外每 14 天补一个，否则手机上完全看不出时间轴
   $('#heat').innerHTML = days.length
-    ? days.map(d => {
+    ? days.map(function (d, i) {
       const lv = d.n === 0 ? 0 : Math.min(4, Math.ceil(d.n / max * 4));
-      return '<div class="col" title="' + esc(d.d) + '：' + d.n + ' 题"><i data-lv="' + lv + '"></i></div>';
+      const dt = new Date(d.d + 'T00:00:00');
+      const show = (dt.getDate() === 1) || i === 0 || (i % 14 === 0);
+      const lbl = show ? '<b class="dl">' + (dt.getMonth() + 1) + '/' + dt.getDate() + '</b>' : '';
+      return '<div class="col" title="' + esc(d.d) + '：' + d.n + ' 题">' +
+        '<i data-lv="' + lv + '"></i>' + lbl + '</div>';
     }).join('')
     : '<div class="empty">还没有学习记录</div>';
 
@@ -1009,7 +1057,8 @@ async function renderSettings() {
     $('#g-out').textContent = '测试中…';
     const r = await post('/api/github/test', {});
     $('#g-out').textContent = r.ok
-      ? ('连通正常：' + (r.login || '') + (r.can_write ? ' · 有写权限' : ' · 无写权限（只能读）'))
+      ? ('连通正常：' + (r.login || r.repo || '') + (r.can_write ? ' · 有写权限' : ' · 无写权限（只能读）') +
+         (r.note ? '　' + r.note : ''))
       : ('连通失败：' + (r.error || ''));
   };
   $('#g-push').onclick = async () => {

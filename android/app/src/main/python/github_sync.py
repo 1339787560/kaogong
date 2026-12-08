@@ -70,10 +70,13 @@ def _is_local(url):
 
 
 def _opener(api_base):
-    # 本机 mock 绕开系统代理：这些机器上常配了 http_proxy，会把 127.0.0.1 也代理走
-    if _is_local(api_base):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener()
+    """一律**直连**，不走系统代理。
+
+    实测坑：本机 https_proxy 的出口 IP 被 GitHub 限流时，走代理拿到的是
+    `403 {"message":"API rate limit exceeded ..."}`，而直连完全正常。
+    这跟 token 有没有权限毫无关系，但旧日志会报成「token 无效或无权限」，误导排查。
+    """
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _request(cfg, method, path, body=None, accept="application/vnd.github+json"):
@@ -112,13 +115,48 @@ def _content_path(cfg, name):
     return "%s/%s" % (d, name) if d else name
 
 
+def _gh_msg(body):
+    """把 GitHub 的 message + documentation_url 抠出来，别再只报状态码。"""
+    if isinstance(body, dict):
+        m = str(body.get("message") or "").strip()
+        doc = str(body.get("documentation_url") or "").strip()
+        return (m + ("　" + doc if doc else "")).strip()
+    return str(body or "").strip()[:300]
+
+
+def _gh_hint(msg):
+    low = (msg or "").lower()
+    if "rate limit" in low:
+        return "（GitHub 限流：通常是代理出口 IP 被限，或未带 token；稍后重试即可）"
+    if "bad credentials" in low:
+        return "（token 本身无效，已被 GitHub 拒绝）"
+    if "resource not accessible" in low or "not accessible by personal access token" in low:
+        return "（fine-grained token 缺少该权限；给它仓库的 Contents 读写即可）"
+    return ""
+
+
 def whoami(cfg):
     """探活 + 校验权限。返回 {ok, login, repo_ok, can_write, error}。"""
     st, body = _request(cfg, "GET", "/user")
+    msg = _gh_msg(body)
+    repo = (cfg.get("repo") or "").strip()
     if st != 200:
-        return {"ok": False, "error": "token 无效或无权限（HTTP %s）" % st, "status": st}
+        # 只有 403 才兜底：fine-grained PAT 没有 User 权限时 /user 就是 403
+        # （"Resource not accessible by personal access token"），这不代表 token 无效。
+        # 401 表示凭证本身无效 —— 此时**绝不能**因为「仓库能读」就判 OK：
+        # 公共仓库不带 token 也能读，仓库可读并不能证明 token 可用（上传会失败）。
+        if repo and st == 403:
+            st2, b2 = _request(cfg, "GET", "/repos/" + repo)
+            if st2 == 200:
+                return {"ok": True, "login": "", "repo": repo, "repo_ok": True,
+                        "can_write": bool((b2 or {}).get("permissions", {}).get("push")),
+                        "note": "已通过仓库校验（/user 不可用：%s）" % (msg or "HTTP %s" % st)}
+            return {"ok": False, "status": st2, "repo": repo, "repo_ok": False,
+                    "error": "仓库不可访问（HTTP %s）：%s%s"
+                             % (st2, _gh_msg(b2) or repo, _gh_hint(_gh_msg(b2)))}
+        return {"ok": False, "status": st,
+                "error": "GitHub 拒绝（HTTP %s）：%s%s" % (st, msg or "无说明", _gh_hint(msg))}
     login = (body or {}).get("login", "")
-    repo = cfg.get("repo") or ""
     out = {"ok": True, "login": login, "repo": repo, "status": 200}
     if repo:
         st2, b2 = _request(cfg, "GET", "/repos/" + repo)
